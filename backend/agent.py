@@ -201,7 +201,7 @@ class CommandContext:
     initial_message_count: int = 0
     scope: Scope | None = None
     tool_group: str = "full"
-    dirty_ids: set[str] = field(default_factory=set)
+    edit_labels: dict[str, list[str]] = field(default_factory=dict)
     generated_names: dict[str, str] = field(default_factory=dict)
     generated_ids: list[str] = field(default_factory=list)
     consumed_ids: set[str] = field(default_factory=set)
@@ -452,6 +452,21 @@ def _path_for(context: CommandContext, file_id: str) -> Path:
     return context.working_paths[file_id]
 
 
+def _record_edit(context, file_id, name, action=None):
+    if name == "grid_layout" and action:
+        name = action
+    categories = (
+        ("comment", "comment"), ("table", "table"), ("row", "rows"), ("column", "columns"),
+        ("sheet", "sheet"), ("formula", "formula"), ("format", "formatting"),
+        ("style", "formatting"), ("paragraph", "paragraph"), ("duplicate", "duplicates"),
+        ("sort", "sort"), ("document", "document"), ("range", "range"), ("cell", "cells"),
+    )
+    label = next((label for keyword, label in categories if keyword in name), "layout")
+    labels = context.edit_labels.setdefault(file_id, [])
+    if label not in labels:
+        labels.append(label)
+
+
 def _execute(name: str, args: dict[str, Any], context: CommandContext) -> Any:
     if context.scope:
         context.scope.check(name, args)
@@ -471,7 +486,7 @@ def _execute(name: str, args: dict[str, Any], context: CommandContext) -> Any:
             return {"file_id": out_id, "file_name": "export" + suffix}
         result = workbook_ops.edit(path, name, spec)
         if name != "transfer_range" or spec.mode != "compare":
-            context.dirty_ids.add(spec.file_id)
+            _record_edit(context, spec.file_id, name, getattr(spec, "action", None))
         return result
     if name in (*TOOL_GROUPS["create"], "draft_from_template"):
         out_id = uuid.uuid4().hex
@@ -576,7 +591,7 @@ def _execute(name: str, args: dict[str, Any], context: CommandContext) -> Any:
         result = {"headers": result[0], "rows": result[1:51], "truncated": True,
                   "returned_rows": 50, "total_matching_rows": len(result) - 1}
     if name not in {"list_sheets", "get_summary", "read_range", "filter", "word_read_document"}:
-        context.dirty_ids.add(file_id)
+        _record_edit(context, file_id, name)
     detail = f"{name} on {session_filename(context, file_id)}"
     elapsed = time.perf_counter() - started
     context.activity.append({"tool": name, "detail": detail, "elapsed_seconds": round(elapsed, 3),
@@ -1127,7 +1142,7 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
             result = _execute(name, dict(args), context)
             if step:
                 context.staged_steps.append(step)
-                context.needs_review |= bool(confirmation or name in workbook_ops.CATALOG or name in
+                context.needs_review |= bool(confirmation or (name in workbook_ops.CATALOG and name != "add_cell_comment") or name in
                                              {"sort", "rename_sheet", "create_table", "modify_table",
                                               "add_row", "add_column", "word_add_table_row", "word_add_table_column"})
             if name in (*TOOL_GROUPS["create"], "draft_from_template"):
@@ -1195,7 +1210,7 @@ def _commit_result(session, context: CommandContext, summary: str) -> dict[str, 
     created: list[str] = []
     replacements: dict[str, str] = {}
     generated_outputs: list[str] = []
-    for old_id in context.dirty_ids:
+    for old_id, labels in context.edit_labels.items():
         if old_id in context.generated_ids:
             continue
         old = session.files[old_id]
@@ -1203,7 +1218,7 @@ def _commit_result(session, context: CommandContext, summary: str) -> dict[str, 
         new_id = uuid.uuid4().hex
         output_path = session.directory / f"{new_id}{old.path.suffix.lower()}"
         shutil.copy2(path, output_path)
-        output = type(old)(new_id, f"{Path(old.display_name).stem}_edited{old.path.suffix.lower()}",
+        output = type(old)(new_id, f"edited-{'&'.join(labels[:2])}{old.path.suffix.lower()}",
                            output_path, output_path.stat().st_size, True)
         session.files[new_id] = output
         replacements[old_id] = new_id
@@ -1214,8 +1229,10 @@ def _commit_result(session, context: CommandContext, summary: str) -> dict[str, 
         suffix = temp_path.suffix.lower()
         output_path = session.directory / f"{new_id}{suffix}"
         shutil.copy2(temp_path, output_path)
-        output = SessionFile(new_id, context.generated_names.get(generated_id, f"merged{suffix}"),
-                             output_path, output_path.stat().st_size, True)
+        display_name = context.generated_names.get(generated_id, f"merged{suffix}")
+        if labels := context.edit_labels.get(generated_id):
+            display_name = f"edited-{'&'.join(labels[:2])}{suffix}"
+        output = SessionFile(new_id, display_name, output_path, output_path.stat().st_size, True)
         session.files[new_id] = output
         created.append(new_id)
         generated_outputs.append(new_id)

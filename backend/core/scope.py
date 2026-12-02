@@ -60,7 +60,7 @@ class Scope(BaseModel):
                 return
         elif args.get("sheet") == self.sheet:
             if self.kind == "sheet" and name in {
-                "read_range", "apply_formatting", "update_cells", "clear_cells", "add_formula",
+                "add_cell_comment", "read_range", "apply_formatting", "update_cells", "clear_cells", "add_formula",
                 "sort", "filter", "create_table", "modify_table", "remove_duplicates",
                 "clear_columns", "clear_rows", "add_column", "delete_column", "delete_columns",
                 "add_row", "delete_row", "delete_rows", "delete_table", "grid_layout", "table_contents",
@@ -69,7 +69,7 @@ class Scope(BaseModel):
             addresses = {
                 "read_range": [args.get("cell_range")], "apply_formatting": [args.get("cell_range")],
                 "update_cells": args.get("updates", {}), "clear_cells": args.get("cells", []),
-                "add_formula": [args.get("cell")],
+                "add_formula": [args.get("cell")], "add_cell_comment": [args.get("cell")],
             }.get(name)
             if addresses and self.kind == "range":
                 left, top, right, bottom = bounds(self.selection)

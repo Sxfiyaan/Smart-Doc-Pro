@@ -157,7 +157,7 @@ def test_tool_command_creates_downloadable_copy_and_undoes(client, monkeypatch):
     assert result["status"] == "complete" and result["can_undo"] is True
     assert len(result["usage"]["requests"]) == 2
     assert all(request["elapsed_seconds"] >= 0 for request in result["usage"]["requests"])
-    assert result["files"][0]["file_name"] == "staff_edited.xlsx"
+    assert result["files"][0]["file_name"] == "edited-cells.xlsx"
     current_files = client.get(f"/api/sessions/{session_id}/files").json()["files"]
     edited_listing = next(item for item in current_files if item["is_current"])
     assert edited_listing["is_output"] is True
@@ -678,3 +678,26 @@ def test_two_table_deletions_and_empty_copy_share_one_preview(client, monkeypatc
     assert [output[c].value for c in ["A2", "D2", "G1", "H1", "G2"]] == [None, None, "Item", "Qty", None]
     assert client.post(url + "/undo").json()["status"] == "undone"
     assert client.get(url + f"/files/{file_id}/download").content == buf.getvalue()
+
+
+def test_comment_on_successive_workbook_versions(client, monkeypatch):
+    sid, file_id, original = upload_workbook(client)
+    url = f"/api/sessions/{sid}"
+    current = file_id
+    for cell in ["A2", "B2"]:
+        use_fake_groq(monkeypatch, tool_call("comment", "add_cell_comment", {
+            "file_id": current, "sheet": "Employees", "cell": cell, "text": "Please verify",
+            "author": "Reviewer",
+        }), FakeMessage(content="Added comment."))
+        result = wait_for_command(client, sid, client.post(url + "/commands", json={
+            "command": f"Comment on {cell}", "scope": {"file_id": current, "kind": "range",
+                                                       "sheet": "Employees", "selection": cell},
+        }))
+        output, = result["files"]
+        assert output["file_name"] == "edited-comment.xlsx"
+        current = output["file_id"]
+    book = load_workbook(BytesIO(client.get(output["download_url"]).content))
+    for cell in ["A2", "B2"]:
+        note = book["Employees"][cell].comment
+        assert (note.text, note.author) == ("Please verify", "Reviewer")
+    assert client.get(f"{url}/files/{file_id}/download").content == original

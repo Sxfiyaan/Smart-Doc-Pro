@@ -6,6 +6,7 @@ from typing import Literal
 from xml.sax.saxutils import escape
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
 from openpyxl.formula.translate import Translator
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.cell_range import CellRange
@@ -27,6 +28,12 @@ class Export(Target):
 
 class Sheet(Target):
     sheet: str
+
+
+class CellComment(Sheet):
+    cell: str = Field(pattern=r"^\$?[A-Za-z]{1,3}\$?[1-9][0-9]*$")
+    text: str = Field(min_length=1, max_length=32767)
+    author: str = Field(default="SmartDoc", min_length=1)
 
 
 class Manage(Sheet):
@@ -63,6 +70,7 @@ class TableEdit(Sheet):
 
 
 CATALOG = {
+    "add_cell_comment": (CellComment, "Add a classic Excel comment (note) to one XLSX cell. Use the requested text and author when supplied."),
     "consolidate_sheets": (Consolidate, "Stack worksheets with matching headers into a new master sheet linked to source cells."),
     "workbook_export": (Export, "Duplicate the file or export XLSX, CSV or a tabular PDF. For CSV/PDF choose the worksheet."),
     "manage_sheet": (Manage, "Create, switch, duplicate, hide, unhide or reorder a worksheet. Position is one-based."),
@@ -257,9 +265,19 @@ def consolidate(wb, spec):
 
 
 def edit(path, name, spec):
+    if name == "add_cell_comment" and path.suffix.lower() != ".xlsx":
+        raise ValueError("Cell comments require an XLSX workbook")
     wb = load_workbook(path)
     try:
-        if name == "consolidate_sheets":
+        if name == "add_cell_comment":
+            x, y, _, _ = bounds(spec.cell)
+            cell = wb[spec.sheet].cell(y, x)
+            if cell.comment is not None:
+                raise ValueError("This cell already has a comment")
+            if not spec.text.strip():
+                raise ValueError("Enter comment text")
+            cell.comment = Comment(spec.text, spec.author)
+        elif name == "consolidate_sheets":
             consolidate(wb,spec)
         elif name == "manage_sheet":
             manage(wb,spec)
