@@ -357,6 +357,11 @@ def edit_paragraph(file_path: str | Path, index: int, text: str,
     document.save(path)
 
 
+def clear_document(file_path: str | Path) -> None:
+    """Replace the command's working copy with an empty Word document."""
+    Document().save(_path(file_path))
+
+
 def delete_paragraph(file_path: str | Path, index: int) -> None:
     path, document = _document(file_path)
     paragraph = _paragraph(document, index)

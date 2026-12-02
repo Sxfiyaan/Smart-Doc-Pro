@@ -1,0 +1,86 @@
+Build "SmartDoc": an AI agent web app that lets users edit Excel and Word files using plain-English commands.
+
+## Goal
+Users upload one or more files, type a command (e.g. "merge all files", "create a table from this data", "delete the second table", "remove duplicates in column B"), and the agent performs the task and returns the updated file for download.
+
+## Tech stack
+- Backend: Python 3.11+, FastAPI
+- File libraries: openpyxl and pandas (Excel/CSV), python-docx (Word), plain Python for .txt
+- LLM: GROQ API via tool use (key read from the GROQ_API_KEY env var)
+- Frontend: simple React or plain HTML/JS page (upload area, command box, chat/log panel, download buttons)
+
+## Supported files
+.xlsx, .csv, .docx, .txt. Multiple files can be uploaded at once.
+
+## Architecture (agent loop)
+1. User uploads files and submits a command.
+2. Backend extracts a compact summary of every file (sheet names, headers, row counts, sample rows, Word tables and headings) and sends it with the command to the LLM.
+3. The LLM does NOT write free-form code. It calls a fixed set of tools (below). The backend executes each tool call and returns the result to the LLM. Loop until the LLM says the task is done.
+4. Always work on copies of the uploaded files. Never overwrite originals.
+5. Return the output files plus a short plain-English summary of what changed.
+
+## Tools the agent must expose
+Excel / CSV:
+- list_sheets, read_range, get_summary
+- create_table(sheet, range, headers, style)
+- modify_table / update_cells / add_column / delete_column / add_row / delete_row
+- delete_table, delete_sheet, rename_sheet
+- sort(range, column, order), filter(range, condition)
+- remove_duplicates(range, columns)
+- merge_files(files, mode: append | join_on_key)
+- apply_formatting(range, bold, fill, borders, number_format)
+- add_formula(cell, formula)
+
+Word:
+- read_document (paragraphs, headings, tables)
+- create_table(location, rows, cols, headers, style)
+- modify_table_cell, add_table_row, add_table_column, delete_table_row, delete_table_column
+- delete_table(index)
+- insert_paragraph, edit_paragraph, delete_paragraph
+- apply_style(paragraph, style)
+
+Cross-file:
+- extract_table(source_file, source_ref) -> data
+- copy_data(source, destination)   # e.g. Word table -> Excel sheet, names column -> Excel
+- generate_report(sources, template: summary | table_report)
+
+## Safety and reliability rules
+- Destructive actions (delete_table, delete_sheet, delete_column, bulk row deletion) require a confirmation step shown in the UI before they run. Show exactly what will be deleted.
+- Validate every tool call (file exists, sheet/table exists, range in bounds). Return clear errors to the LLM so it can self-correct.
+- Keep a per-session undo history (snapshot before each command) with an "Undo last command" button.
+- If a command is ambiguous (e.g. "delete the table" and there are three tables), ask a clarifying question instead of guessing.
+- Limit upload size (e.g. 20 MB per file) and sanitize file names. Process files in an isolated temp directory per session and clean up afterward.
+- Preserve existing formatting in untouched parts of the file.
+
+## Frontend requirements
+- Drag-and-drop multi-file upload with file list
+- Command input with example chips ("Merge all files", "Create a table from this data", "Copy names into Excel", "Remove duplicates")
+- Live activity log showing each step the agent performs
+- Preview of the result (first rows of sheets, Word table preview)
+- Download button for each output file, plus Undo
+
+## Project structure
+smartdoc/
+  backend/ (main.py, agent.py, tools/excel_tools.py, tools/word_tools.py, tools/cross_tools.py, schemas.py)
+  frontend/
+  tests/
+  README.md
+  requirements.txt
+  .env.example
+
+## Deliverables
+1. Working code for the above, runnable with `uvicorn backend.main:app` and a documented frontend start command.
+2. Unit tests for every tool (create, modify, delete table in both Excel and Word; merge; dedupe; sort/filter; cross-file copy) using small fixture files.
+3. README with setup steps, example commands, and the tool list.
+
+## Build order
+Work in milestones and run tests after each:
+1. Project scaffold + file upload/download
+2. Excel tools + tests
+3. Word tools + tests
+4. LLM agent loop with tool calling
+5. Cross-file tools (merge, extract, copy, report)
+6. Frontend, confirmation step for destructive actions, undo
+7. Error handling, README, final test pass
+
+Start with milestone 1 and ask me before making any decision that is not covered above.

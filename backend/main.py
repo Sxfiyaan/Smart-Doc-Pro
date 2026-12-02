@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from backend.session_file import SessionFile
+from backend.core.scope import Scope
 from backend import agent
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -51,6 +52,7 @@ class Session:
 
 
 class CommandRequest(BaseModel):
+    scope: Scope | None = None
     command: str
     output_format: Literal["docx", "xlsx"] | None = None
 
@@ -273,7 +275,7 @@ async def run_command(session_id: str, request: CommandRequest) -> dict:
         if session.pending_command is not None or session.active_command_id:
             raise HTTPException(status_code=409, detail="Confirm or cancel the pending action first")
         try:
-            context = agent.start_command(session, request.command, request.output_format)
+            context = agent.start_command(session, request.command, request.output_format, request.scope)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _schedule_command(session, context)
@@ -329,10 +331,10 @@ async def confirm_command(session_id: str, request: ConfirmationRequest) -> dict
     session = await get_session(session_id)
     async with session.command_lock:
         context = session.pending_command
-        if context is None or context.command_id != request.confirmation_id:
+        if context is None or session.command_results[context.command_id].get("confirmation_id") != request.confirmation_id:
             raise HTTPException(status_code=404, detail="Pending confirmation not found")
+        session.pending_command = None
         if not request.confirmed:
-            session.pending_command = None
             agent.abort_context(context)
             result = {"status": "cancelled", "summary": "Action cancelled. No uploaded files were changed."}
             session.command_results[context.command_id] = result

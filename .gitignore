@@ -5,3 +5,9 @@ __pycache__/
 .env.*
 !.env.example
 groq usage/requests.jsonl
+# Demo videos
+videos/
+
+# VS Code backup
+.vscode/settings.backup.json
+

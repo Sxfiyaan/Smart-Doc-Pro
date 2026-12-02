@@ -24,6 +24,9 @@ from openpyxl.utils.cell import column_index_from_string, get_column_letter, ran
 
 from backend.session_file import SessionFile
 from backend.tools import generation
+from backend.excel import workbook as workbook_ops
+from backend.core.scope import Scope
+from backend.core.preview import overwrite_preview
 from backend.tools import excel_tools as excel
 from backend.tools import word_tools as word
 
@@ -33,7 +36,7 @@ load_dotenv()
 
 MAX_TOOL_TURNS = 12
 MAX_CHAT_HISTORY_MESSAGES = 6
-DESTRUCTIVE_TOOLS = {"clear_cells", "clear_columns", "clear_rows", "delete_column", "delete_columns", "delete_row", "delete_rows", "delete_table", "delete_sheet", "remove_duplicates", "word_delete_paragraph", "word_delete_table", "word_delete_table_row", "word_delete_table_column"}
+DESTRUCTIVE_TOOLS = {"word_clear_document", "clear_cells", "clear_columns", "clear_rows", "delete_column", "delete_columns", "delete_row", "delete_rows", "delete_table", "delete_sheet", "remove_duplicates", "word_delete_paragraph", "word_delete_table", "word_delete_table_row", "word_delete_table_column"}
 
 
 def _tool(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -93,6 +96,7 @@ TOOLS = [
     _tool("word_insert_paragraph", "Insert a paragraph before an index, or append it when index is null.", {"file_id": FILE, "text": {"type": "string"}, "index": {"type": ["integer", "null"]}, "style": {"type": ["string", "null"]}}, ["file_id", "text"]),
     _tool("word_edit_paragraph", "Replace one paragraph's text and optionally its style.", {"file_id": FILE, "index": {"type": "integer"}, "text": {"type": "string"}, "style": {"type": ["string", "null"]}}, ["file_id", "index", "text"]),
     _tool("word_apply_style", "Apply a built-in Word paragraph style such as Heading 1 or Normal.", {"file_id": FILE, "index": {"type": "integer"}, "style": {"type": "string"}}, ["file_id", "index", "style"]),
+    _tool("word_clear_document", "Clear an entire Word document in one operation. Use only for an explicit request to empty the whole file. Requires confirmation.", {"file_id": FILE}, ["file_id"]),
     _tool("word_delete_paragraph", "Delete one paragraph. Requires confirmation.", {"file_id": FILE, "index": {"type": "integer"}}, ["file_id", "index"]),
     _tool("word_create_table", "Create a Word table with optional headers, style, and paragraph location.", {"file_id": FILE, "rows": {"type": "integer", "minimum": 1}, "columns": {"type": "integer", "minimum": 1}, "headers": {"type": ["array", "null"], "items": {"type": "string"}}, "style": {"type": ["string", "null"]}, "location": {"type": ["integer", "null"]}}, ["file_id", "rows", "columns"]),
     _tool("word_modify_table_cell", "Replace a Word table cell's text. Indexes are zero-based.", {"file_id": FILE, "table_index": {"type": "integer"}, "row": {"type": "integer"}, "column": {"type": "integer"}, "text": {"type": "string"}}, ["file_id", "table_index", "row", "column", "text"]),
@@ -102,6 +106,10 @@ TOOLS = [
     _tool("word_delete_table_row", "Delete one Word table row. Requires confirmation.", {"file_id": FILE, "table_index": {"type": "integer"}, "row": {"type": "integer"}}, ["file_id", "table_index", "row"]),
     _tool("word_delete_table_column", "Delete one Word table column. Requires confirmation.", {"file_id": FILE, "table_index": {"type": "integer"}, "column": {"type": "integer"}}, ["file_id", "table_index", "column"]),
 ]
+
+for tool_name, (arguments, description) in workbook_ops.CATALOG.items():
+    TOOLS.append({"type": "function", "function": {"name": tool_name, "description": description,
+                                                  "parameters": arguments.model_json_schema()}})
 
 ALL_TOOL_NAMES = [tool["function"]["name"] for tool in TOOLS]
 TOOLS_BY_NAME = {tool["function"]["name"]: tool for tool in TOOLS}
@@ -118,12 +126,13 @@ TOOL_GROUPS = {
     "word_all": [
         "create_document", "draft_from_template",
         "word_merge_documents", "word_read_document", "word_insert_paragraph",
-        "word_edit_paragraph", "word_apply_style", "word_delete_paragraph",
+        "word_edit_paragraph", "word_apply_style", "word_delete_paragraph", "word_clear_document",
         "word_create_table", "word_modify_table_cell", "word_add_table_row",
         "word_add_table_column", "word_delete_table", "word_delete_table_row",
         "word_delete_table_column",
     ],
     "excel_all": [
+        *workbook_ops.CATALOG,
         "create_workbook",
         "list_sheets", "get_summary", "read_range", "create_table", "modify_table",
         "update_cells", "clear_cells", "clear_columns", "clear_rows", "add_column",
@@ -190,6 +199,7 @@ class CommandContext:
     messages: list[dict[str, Any]]
     prompt_component_chars: dict[str, int] = field(default_factory=dict)
     initial_message_count: int = 0
+    scope: Scope | None = None
     tool_group: str = "full"
     dirty_ids: set[str] = field(default_factory=set)
     generated_names: dict[str, str] = field(default_factory=dict)
@@ -197,6 +207,9 @@ class CommandContext:
     consumed_ids: set[str] = field(default_factory=set)
     activity: list[dict[str, Any]] = field(default_factory=list)
     usage_records: list[dict[str, Any]] = field(default_factory=list)
+    staged_steps: list[dict] = field(default_factory=list)
+    needs_review: bool = False
+    reviewed_summary: str | None = None
     pending_call: dict[str, Any] | None = None
 
 
@@ -345,10 +358,15 @@ def inspect_session(session) -> dict[str, Any]:
             "usage": groq_usage.summarize([usage_record]) if usage_record else None}
 
 
-def start_command(session, command: str, output_format: str | None = None) -> CommandContext:
+def start_command(session, command: str, output_format: str | None = None, scope: Scope | None = None) -> CommandContext:
     if not command.strip():
         raise ValueError("Enter a command first")
     input_ids = [] if output_format else list(session.current_file_ids)
+    if scope is not None:
+        if scope.file_id not in input_ids:
+            raise ValueError("Choose a current file for the scope")
+        scope = scope.resolve(session.files[scope.file_id].path)
+        input_ids = [scope.file_id]
     tool_group = output_format or route(command, [session.files[key] for key in input_ids])[0]
     work_dir = session.directory / f"command-{uuid.uuid4().hex}"
     work_dir.mkdir(parents=True, exist_ok=False)
@@ -394,7 +412,10 @@ def start_command(session, command: str, output_format: str | None = None) -> Co
                           "its file ID, match exact source text, and preserve its structure. Add styled paragraphs "
                           "if more space is needed. Call draft_from_template once with the finished content. "
                           "Ask which file to use if the template is ambiguous.")
+    system_content += " Plan all requested steps on the private working copy before finishing. Approval happens once after planning. To duplicate an empty table, use table_contents before deleting its source. Ask which table to duplicate if ambiguous."
     current_request = f"Current files and summaries:\n{json.dumps(summaries, ensure_ascii=False, default=str)}\n\nUser: {command}"
+    if scope:
+        system_content += " Enforce this user-selected scope: " + scope.model_dump_json(exclude_none=True)
     messages = [{"role": "system", "content": system_content}, *history,
                 {"role": "user", "content": current_request}]
     prompt_component_chars = {
@@ -404,7 +425,7 @@ def start_command(session, command: str, output_format: str | None = None) -> Co
     }
     context = CommandContext(uuid.uuid4().hex, command, work_dir, input_ids,
                              working_paths, messages, prompt_component_chars=prompt_component_chars,
-                             initial_message_count=len(messages), tool_group=tool_group)
+                             initial_message_count=len(messages), scope=scope, tool_group=tool_group)
     if output_format:
         context.activity.append({"tool": "agent", "detail": f"Generating a new .{output_format} file"})
     else:
@@ -432,6 +453,26 @@ def _path_for(context: CommandContext, file_id: str) -> Path:
 
 
 def _execute(name: str, args: dict[str, Any], context: CommandContext) -> Any:
+    if context.scope:
+        context.scope.check(name, args)
+    if name in workbook_ops.CATALOG:
+        spec = workbook_ops.CATALOG[name][0].model_validate(args)
+        path = _path_for(context, spec.file_id)
+        if name == "workbook_export":
+            if path.suffix.lower() not in {".xlsx", ".csv"}:
+                raise ValueError("Select a spreadsheet")
+            suffix = path.suffix if spec.format == "duplicate" else "." + spec.format
+            out_id = uuid.uuid4().hex
+            output = context.work_dir / (out_id + suffix)
+            workbook_ops.output(path, output, spec)
+            context.generated_ids.append(out_id)
+            context.generated_names[out_id] = "export" + suffix
+            context.working_paths[out_id] = output
+            return {"file_id": out_id, "file_name": "export" + suffix}
+        result = workbook_ops.edit(path, name, spec)
+        if name != "transfer_range" or spec.mode != "compare":
+            context.dirty_ids.add(spec.file_id)
+        return result
     if name in (*TOOL_GROUPS["create"], "draft_from_template"):
         out_id = uuid.uuid4().hex
         suffix = ".xlsx" if name == "create_workbook" else ".docx"
@@ -509,6 +550,7 @@ def _execute(name: str, args: dict[str, Any], context: CommandContext) -> Any:
         "word_insert_paragraph": lambda: word.insert_paragraph(path, args["text"], args.get("index"), args.get("style")),
         "word_edit_paragraph": lambda: word.edit_paragraph(path, args["index"], args["text"], args.get("style")),
         "word_apply_style": lambda: word.apply_style(path, args["index"], args["style"]),
+        "word_clear_document": lambda: word.clear_document(path),
         "word_delete_paragraph": lambda: word.delete_paragraph(path, args["index"]),
         "word_create_table": lambda: word.create_table(path, args["rows"], args["columns"], args.get("headers"), args.get("style", "Table Grid"), args.get("location")),
         "word_modify_table_cell": lambda: word.modify_table_cell(path, args["table_index"], args["row"], args["column"], args["text"]),
@@ -620,8 +662,15 @@ def session_filename(context: CommandContext, file_id: str) -> str:
 
 def _confirm_info(name: str, args: dict[str, Any], session, context: CommandContext) -> dict[str, Any]:
     file_id = args.get("file_id")
+    if context.scope:
+        context.scope.check(name, args)
     item = session.files.get(file_id)
     label = item.display_name if item else "generated workbook"
+    if name == "word_clear_document":
+        return {"action": name, "title": "Clear entire Word document", "file_name": label,
+                "detail": f"Create a blank copy of {label} using the default Word layout. "
+                          "This clears all text, tables, pictures, headers, footers and other content.",
+                "target": {}, "exact": {}}
     target = {"clear_cells": "Clear cell values", "clear_columns": "Clear column values", "clear_rows": "Clear row values", "delete_column": "Delete column", "delete_columns": "Delete columns", "delete_row": "Delete row", "delete_rows": "Delete rows",
               "delete_table": "Delete table", "delete_sheet": "Delete sheet",
               "remove_duplicates": "Remove duplicate rows", "word_delete_paragraph": "Delete paragraph",
@@ -968,7 +1017,30 @@ def _recover_malformed_clear_call(error: Exception, command: str) -> dict[str, A
     return {"file_id": file_match.group(1), "sheet": sheet, "cells": cells}
 
 
+_CLEAR_WHOLE_DOCUMENT = re.compile(
+    r"(?:please\s+)?(?:delete|clear|remove|erase)\s+"
+    r"(?:all(?:\s+the)?\s+contents?|(?:the\s+)?entire\s+contents?|everything)"
+    r"(?:\s+(?:from|in|of)\s+(?:(?:the|this|my)\s+)?(?:uploaded\s+)?"
+    r"(?:(?:word|docx)\s+)?(?:file|document))?[.!]?", re.I,
+)
+
+
 def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> dict[str, Any]:
+    if confirmed and context.reviewed_summary is not None:
+        return _commit_result(session, context, context.reviewed_summary)
+    if (len(context.original_ids) == 1 and context.tool_group == "word_all"
+            and _CLEAR_WHOLE_DOCUMENT.fullmatch(context.command.strip())):
+        file_id = context.original_ids[0]
+        args = {"file_id": file_id}
+        if confirmed and context.pending_call:
+            _execute("word_clear_document", args, context)
+            context.pending_call = None
+            return _commit_result(session, context, "Cleared the entire Word document in an edited copy.")
+        context.pending_call = {"name": "word_clear_document", "arguments": json.dumps(args)}
+        return {"status": "confirmation_required", "command_id": context.command_id,
+                "confirmation_id": uuid.uuid4().hex,
+                "confirmation": _confirm_info("word_clear_document", args, session, context),
+                "activity": context.activity, "usage": groq_usage.summarize(context.usage_records)}
     complete, model = _model_client()
     available_tools = tools_for(context.tool_group)
     tool_choice = "auto"
@@ -981,13 +1053,6 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
             limit = generation.requested_page_limit(context.command)
             if limit is not None and limit > 0:
                 pages["maxItems"] = limit
-    if confirmed and context.pending_call:
-        call = context.pending_call
-        args = json.loads(call["arguments"])
-        result = _execute(call["name"], args, context)
-        context.messages.append({"role": "tool", "tool_call_id": call["id"],
-                                 "name": call["name"], "content": json.dumps(_json_value(result), default=str)})
-        context.pending_call = None
     for turn in range(1, MAX_TOOL_TURNS + 1):
         component_chars = _request_component_chars(context)
         started = time.perf_counter()
@@ -1010,13 +1075,12 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
                 }
             }]})
             confirmation = _confirm_info("clear_cells", args, session, context)
-            context.pending_call = {"id": call_id, "name": "clear_cells",
-                                    "arguments": json.dumps(args)}
-            context.activity.append({"tool": "clear_cells",
-                                     "detail": "Recovered the exact selected cells from a malformed tool request; awaiting confirmation"})
-            return {"status": "confirmation_required", "confirmation_id": context.command_id,
-                    "confirmation": confirmation, "activity": context.activity,
-                    "usage": groq_usage.summarize(context.usage_records)}
+            result = _execute("clear_cells", dict(args), context)
+            context.staged_steps.append(confirmation)
+            context.needs_review = True
+            context.messages.append({"role":"tool", "tool_call_id":call_id, "name":"clear_cells",
+                                     "content":json.dumps(_json_value(result), default=str)})
+            continue
         context.usage_records.append(groq_usage.record_success(
             response=response, model=model, phase="command",
             elapsed_seconds=time.perf_counter() - started,
@@ -1029,7 +1093,7 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
         if not calls:
             if context.tool_group in {"docx", "xlsx"}:
                 raise RuntimeError("The model returned text without generating the requested file. Please try again.")
-            return _commit_result(session, context, message.content or "Done.")
+            return _review_or_commit(session, context, message.content or "Done.")
         if len(calls) > 1:
             for call in calls:
                 context.messages.append({"role": "tool", "tool_call_id": call["id"],
@@ -1046,16 +1110,26 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
         try:
             args = json.loads(function.get("arguments") or "{}")
             name, args = _normalize_tool_request(name, args, context.command)
-            if name in DESTRUCTIVE_TOOLS:
+            if context.scope:
+                context.scope.check(name, args)
+            preview = None
+            if name in {"word_edit_paragraph", "word_modify_table_cell", "add_formula", "update_cells"}:
+                preview = overwrite_preview(_path_for(context, args["file_id"]), name, args)
+                if preview:
+                    preview["file_name"] = session.files[args["file_id"]].display_name if args["file_id"] in session.files else "Generated file"
+            if preview or name in DESTRUCTIVE_TOOLS:
                 if name == "remove_duplicates":
                     context.activity.append({"tool": name, "detail": "Checking the selected rows for duplicate values before confirmation"})
-                confirmation = _confirm_info(name, args, session, context)
-                context.pending_call = {"id": call["id"], "name": name, "arguments": json.dumps(args)}
-                return {"status": "confirmation_required", "confirmation_id": context.command_id,
-                        "confirmation": confirmation,
-                        "activity": context.activity,
-                        "usage": groq_usage.summarize(context.usage_records)}
-            result = _execute(name, args, context)
+                confirmation = preview or _confirm_info(name, args, session, context)
+            else:
+                confirmation = None
+            step = _describe_step(session, context, name, args, confirmation)
+            result = _execute(name, dict(args), context)
+            if step:
+                context.staged_steps.append(step)
+                context.needs_review |= bool(confirmation or name in workbook_ops.CATALOG or name in
+                                             {"sort", "rename_sheet", "create_table", "modify_table",
+                                              "add_row", "add_column", "word_add_table_row", "word_add_table_column"})
             if name in (*TOOL_GROUPS["create"], "draft_from_template"):
                 break
             content = _json_value(result)
@@ -1064,12 +1138,56 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
             context.messages.append({"role": "tool", "tool_call_id": call["id"], "name": name,
                                      "content": json.dumps(content, default=str)})
         except Exception as exc:
+            if context.staged_steps or name in workbook_ops.CATALOG:
+                raise ValueError(f"Workflow discarded because {name} failed: {exc}") from exc
             context.activity.append({"tool": name, "detail": f"Tool error: {exc}"})
             context.messages.append({"role": "tool", "tool_call_id": call["id"], "name": name,
                                      "content": json.dumps({"error": str(exc)})})
     else:
         raise RuntimeError("The agent reached its tool-call limit before completing the command")
-    return _commit_result(session, context, f"Created {result}.")
+    return _review_or_commit(session, context, f"Created {result}.")
+
+
+def _describe_step(session, context, name, args, confirmation):
+    if confirmation:
+        return confirmation
+    if name in {"list_sheets", "get_summary", "read_range", "filter", "word_read_document"} or (
+        name == "transfer_range" and args.get("mode") == "compare"
+    ):
+        return None
+    file_id = args.get("file_id")
+    item = session.files.get(file_id)
+    filename = item.display_name if item else context.generated_names.get(file_id, "")
+    if name == "table_contents":
+        ws_name, table = args["sheet"], args["table_name"]
+        if args["action"] == "duplicate_empty":
+            detail = (f"Copy the headers and table style of {table} on {ws_name} to "
+                      f"{args.get('destination')} as {args.get('new_name')}, with blank data rows.")
+        else:
+            detail = f"Remove table {table} on {ws_name} and clear its headers and all data cells."
+        preview = _destructive_preview("delete_table", args, _path_for(context, file_id))
+        return {"action": name, "title": "Change table", "file_name": filename, "target": {"sheet": ws_name},
+                "detail": detail, "exact": preview}
+    fields = ", ".join(f"{key.replace('_', ' ')} = {value}" for key, value in args.items()
+                       if key not in {"file_id", "file_ids"})
+    title = name.replace("_", " ").capitalize()
+    return {"title": title, "action": name, "file_name": filename, "target": {}, "exact": {},
+            "detail": f"{title} in {filename}: {fields}"}
+
+
+def _review_or_commit(session, context, summary):
+    if not context.needs_review:
+        return _commit_result(session, context, summary)
+    steps = context.staged_steps
+    context.reviewed_summary = summary
+    confirmation = dict(steps[0]) if len(steps) == 1 else {
+        "action": "workflow", "title": "Review workbook changes", "detail": "Apply all listed changes together?",
+        "exact": {}, "target": {},
+    }
+    confirmation["steps"] = steps
+    return {"status": "confirmation_required", "command_id": context.command_id,
+            "confirmation_id": uuid.uuid4().hex, "confirmation": confirmation,
+            "activity": context.activity, "usage": groq_usage.summarize(context.usage_records)}
 
 
 def _commit_result(session, context: CommandContext, summary: str) -> dict[str, Any]:

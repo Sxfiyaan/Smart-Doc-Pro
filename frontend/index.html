@@ -131,6 +131,12 @@
       <button class="chip" type="button">Use the uploaded Word document as a template for a new brief</button>
       <button class="chip" type="button">Explain what this file contains</button>
     </div>
+    <details><summary>Command scope</summary>
+      <label>File <select id="scope-file"><option value="">All current files</option></select></label>
+      <label>Scope <select id="scope-kind"><option value="file">Whole file</option><option value="sheet">Worksheet</option><option value="range">Cell range</option><option value="section">Word section</option><option value="paragraphs">Word paragraphs</option></select></label>
+      <label>Worksheet <input id="scope-sheet" placeholder="Sheet1"></label>
+      <label>Selection <input id="scope-selection" placeholder="B2:D8, section 1, or paragraphs 2-5"></label>
+    </details>
     <textarea id="command" placeholder="Describe the Word document or Excel workbook you want to create or edit…"></textarea>
     <div class="row space" style="margin-top:12px"><span class="muted">You will review destructive changes before they run.</span><button id="run">Send to SmartDoc</button></div>
     <p id="command-status" class="status" aria-live="polite"></p>
@@ -237,6 +243,11 @@
   }
   async function refreshFileList() {
     const result = await api(`/api/sessions/${sessionId}/files`);
+    const scopeFile = $('#scope-file'), previous = scopeFile.value;
+    scopeFile.replaceChildren(new Option('All current files', ''));
+    for (const file of result.files.filter(item => item.is_current))
+      scopeFile.add(new Option(file.file_name, file.file_id));
+    if ([...scopeFile.options].some(option => option.value === previous)) scopeFile.value = previous;
     const root = $('#files'); root.replaceChildren();
     for (const file of result.files.filter(item => item.is_current)) {
       const li = document.createElement('li'); li.className='file-item';
@@ -306,6 +317,9 @@
   }
   function renderConfirmation(confirmation) {
     const root = $('#confirm-content'); root.replaceChildren();
+    for (const step of confirmation.steps || [confirmation]) renderStep(root, step);
+  }
+  function renderStep(root, confirmation) {
     const target = confirmation.target || {}, exact = confirmation.exact || {};
     const warning = document.createElement('p'); warning.className = 'confirmation-summary';
     warning.textContent = confirmation.detail || 'This action will change the uploaded file.'; root.append(warning);
@@ -364,7 +378,23 @@
     activeAssistantMessage = appendChatMessage('assistant', 'I’m reviewing your request.');
     busy(true); setStatus($('#command-status'), 'SmartDoc is working…');
     try {
-      const result = await api(`/api/sessions/${sessionId}/commands`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({command, output_format:format}) });
+      let scope;
+      if (!format) {
+        const file_id = $('#scope-file').value, kind = $('#scope-kind').value;
+        if (kind !== 'file' && !file_id) throw new Error('Choose a file for the selected scope.');
+        if (file_id) {
+          scope = {file_id, kind};
+          const selection = $('#scope-selection').value.trim();
+          if (kind === 'sheet' || kind === 'range') scope.sheet = $('#scope-sheet').value.trim();
+          if (kind === 'range') scope.selection = selection;
+          if (kind === 'section' || kind === 'paragraphs') {
+            const match = /^(\d+)(?:-(\d+))?$/.exec(selection);
+            if (!match || (kind === 'section' && match[2])) throw new Error('Enter a section number or paragraph range.');
+            scope.first = Number(match[1]); scope.last = Number(match[2] || match[1]);
+          }
+        }
+      }
+      const result = await api(`/api/sessions/${sessionId}/commands`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({command, output_format:format, scope}) });
       if (!format) $('#command').value = '';
       if (result.status === 'running') await waitForCommand(result.command_id); else await handleResult(result);
     } catch (error) { updateChatMessage(activeAssistantMessage, error.message, true); setStatus($('#command-status'), error.message, true); busy(false); }
@@ -374,7 +404,7 @@
     showActivity(result.activity || []);
     renderUsage(result.usage);
     if (result.status === 'confirmation_required') {
-      pendingConfirmation = result.confirmation_id;
+      pendingConfirmation = result;
       updateChatMessage(activeAssistantMessage, 'This change needs your confirmation. I’ve listed the affected data in the confirmation window.');
       $('#confirm-title').textContent = result.confirmation.title;
       $('#confirm-detail').textContent = result.confirmation.detail;
@@ -410,22 +440,34 @@
       await new Promise(resolve => setTimeout(resolve, 350));
     }
   }
-  $('#confirm-action').addEventListener('click', async () => {
-    if (!pendingConfirmation) return;
-    const confirmationId = pendingConfirmation; busy(true); setStatus($('#command-status'), 'Applying confirmed change…');
-    try {
-      const result = await api(`/api/sessions/${sessionId}/commands/confirm`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirmation_id:confirmationId, confirmed:true}) });
-      if (result.status === 'running') await waitForCommand(result.command_id); else await handleResult(result);
-    } catch (error) { setStatus($('#command-status'), error.message, true); busy(false); $('#confirm-dialog').close(); }
+  $('#confirm-action').addEventListener('click', () => submitConfirmation(true));
+  $('#cancel-action').addEventListener('click', () => submitConfirmation(false));
+  $('#confirm-dialog').addEventListener('cancel', event => {
+    event.preventDefault();
+    submitConfirmation(false);
   });
-  $('#confirm-dialog').addEventListener('cancel', event => { event.preventDefault(); cancelPending(); });
-  $('#cancel-action').addEventListener('click', cancelPending);
-  async function cancelPending() {
-    if (!pendingConfirmation) { $('#confirm-dialog').close(); return; }
+  async function submitConfirmation(confirmed) {
+    const pending = pendingConfirmation;
+    if (!pending) return;
+    pendingConfirmation = null;
+    $('#confirm-dialog').close();
+    busy(true);
+    setStatus($('#command-status'), confirmed ? 'Applying confirmed change...' : 'Cancelling change...');
     try {
-      const result = await api(`/api/sessions/${sessionId}/commands/confirm`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirmation_id:pendingConfirmation, confirmed:false}) });
-      await handleResult(result);
-    } catch (error) { setStatus($('#command-status'), error.message, true); $('#confirm-dialog').close(); }
+      const result = await api(`/api/sessions/${sessionId}/commands/confirm`, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({confirmation_id:pending.confirmation_id, confirmed})
+      });
+      if (result.status === 'running') await waitForCommand(result.command_id);
+      else await handleResult(result);
+    } catch (error) {
+      // The server may have accepted the decision before the connection failed.
+      try { await waitForCommand(pending.command_id); }
+      catch {
+        await handleResult(pending);
+        setStatus($('#command-status'), error.message, true);
+      }
+    }
   }
   $('#undo').addEventListener('click', async () => {
     busy(true);

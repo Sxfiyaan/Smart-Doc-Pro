@@ -150,7 +150,10 @@ def test_tool_command_creates_downloadable_copy_and_undoes(client, monkeypatch):
                   FakeMessage(content="Updated the first employee name."))
     response = client.post(f"/api/sessions/{session_id}/commands",
                            json={"command": "Change the first employee name to Anya"})
-    result = wait_for_command(client, session_id, response)
+    preview = wait_for_command(client, session_id, response)
+    assert preview["confirmation"]["title"] == "Review overwrite"
+    result = wait_for_command(client, session_id, client.post(f"/api/sessions/{session_id}/commands/confirm",
+                              json={"confirmation_id": preview["confirmation_id"], "confirmed": True}))
     assert result["status"] == "complete" and result["can_undo"] is True
     assert len(result["usage"]["requests"]) == 2
     assert all(request["elapsed_seconds"] >= 0 for request in result["usage"]["requests"])
@@ -177,7 +180,7 @@ def test_tool_command_creates_downloadable_copy_and_undoes(client, monkeypatch):
 def test_destructive_call_requires_confirmation_and_can_be_cancelled(client, monkeypatch):
     session_id, file_id, original = upload_workbook(client)
     use_fake_groq(monkeypatch, tool_call("call-del", "delete_sheet",
-                                         {"file_id": file_id, "sheet": "Notes"}))
+                                         {"file_id": file_id, "sheet": "Notes"}), FakeMessage(content="Done."))
     response = client.post(f"/api/sessions/{session_id}/commands", json={"command": "Delete Notes sheet"})
     pending = wait_for_command(client, session_id, response)
     assert pending["status"] == "confirmation_required"
@@ -274,6 +277,9 @@ def test_draft_from_template_then_revise(client, monkeypatch):
     }), FakeMessage(content="Revised the brief."))
     revised = wait_for_command(client, sid, client.post(f"/api/sessions/{sid}/commands",
                                json={"command": "Revise the closing line of the AI brief"}))
+    assert revised["confirmation"]["title"] == "Review overwrite"
+    revised = wait_for_command(client, sid, client.post(f"/api/sessions/{sid}/commands/confirm",
+                              json={"confirmation_id": revised["confirmation_id"], "confirmed": True}))
     loaded = WordDocument(BytesIO(client.get(revised["files"][0]["download_url"]).content))
     assert loaded.paragraphs[1].text == "Check accuracy."
 
@@ -383,7 +389,7 @@ def test_sort_then_duplicate_confirmation_reports_progress_and_exact_rows(client
                                                 "cell_range": "A1:B4", "column": "A", "order": "asc"}),
                   tool_call("dedupe", "remove_duplicates", {"file_id": uploaded["file_id"],
                                                                "sheet": "Students", "cell_range": None,
-                                                               "columns": None}))
+                                                               "columns": None}), FakeMessage(content="Done."))
     started = client.post(f"/api/sessions/{session_id}/commands",
                           json={"command": "Sort by Superset ID then remove duplicate rows across all columns"})
     pending = wait_for_command(client, session_id, started)
@@ -391,7 +397,7 @@ def test_sort_then_duplicate_confirmation_reports_progress_and_exact_rows(client
     tools = [event["tool"] for event in pending["activity"]]
     assert "sort" in tools
     assert "remove_duplicates" in tools
-    assert pending["confirmation"]["exact"]["duplicate_rows"] == [
+    assert pending["confirmation"]["steps"][-1]["exact"]["duplicate_rows"] == [
         {"row_number": 3, "values": [100, "A"]}
     ]
 
@@ -530,7 +536,10 @@ def test_word_command_creates_an_edited_copy_and_requires_confirmation_for_delet
                                                                     "index": 1, "text": "Approved status"}),
                   FakeMessage(content="Updated the status paragraph."))
     started = client.post(f"/api/sessions/{session_id}/commands", json={"command": "Change the status to approved"})
-    result = wait_for_command(client, session_id, started)
+    preview = wait_for_command(client, session_id, started)
+    assert preview["confirmation"]["title"] == "Review overwrite"
+    result = wait_for_command(client, session_id, client.post(f"/api/sessions/{session_id}/commands/confirm",
+                              json={"confirmation_id": preview["confirmation_id"], "confirmed": True}))
     assert result["status"] == "complete"
     output = client.get(f"/api/sessions/{session_id}/files/{result['files'][0]['file_id']}/download")
     edited = WordDocument(BytesIO(output.content))
@@ -592,3 +601,80 @@ def test_malformed_groq_null_updates_recover_as_confirmed_cell_clear(client, mon
     assert edited["List - 2"]["G12"].value is None
     assert edited["List - 2"]["H6"].value is None
     edited.close()
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_compound_confirmation_is_single_use(client, monkeypatch, approved):
+    session_id, file_id, original = upload_workbook(client)
+    use_fake_groq(monkeypatch,
+                  tool_call("first", "delete_sheet", {"file_id": file_id, "sheet": "Notes"}),
+                  tool_call("second", "clear_rows", {"file_id": file_id, "sheet": "Employees", "rows": "2"}),
+                  FakeMessage(content="Completed both edits."))
+    url = f"/api/sessions/{session_id}/commands"
+    first = wait_for_command(client, session_id, client.post(url, json={"command": "Delete Notes then clear row 2"}))
+    assert [step["action"] for step in first["confirmation"]["steps"]] == ["delete_sheet", "clear_rows"]
+    assert client.get(f"/api/sessions/{session_id}/files/{file_id}/download").content == original
+    decision = {"confirmation_id": first["confirmation_id"], "confirmed": approved}
+    result = wait_for_command(client, session_id, client.post(url + "/confirm", json=decision))
+    assert client.post(url + "/confirm", json=decision).status_code == 404
+    assert result["status"] == ("complete" if approved else "cancelled")
+    if approved:
+        book = load_workbook(BytesIO(client.get(result["files"][0]["download_url"]).content))
+        assert book.sheetnames == ["Employees"] and book.active["A2"].value is None
+        assert client.post(f"/api/sessions/{session_id}/undo").json()["status"] == "undone"
+    assert client.get(f"/api/sessions/{session_id}/files/{file_id}/download").content == original
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_clear_whole_docx_has_one_confirmation(client, approve):
+    session = client.post("/api/sessions").json()["session_id"]
+    url = f"/api/sessions/{session}"
+    original = docx_bytes()
+    file_id = client.post(url + "/files", files=[("files", ("demo.docx", original))]).json()["files"][0]["file_id"]
+    pending = wait_for_command(client, session, client.post(url + "/commands", json={
+        "command": "delete all the content from the file"}))
+    assert pending["confirmation"]["action"] == "word_clear_document"
+    decision = {"confirmation_id": pending["confirmation_id"], "confirmed": approve}
+    result = wait_for_command(client, session, client.post(url + "/commands/confirm", json=decision))
+    assert result["status"] == ("complete" if approve else "cancelled")
+    assert client.get(f"{url}/files/{file_id}/download").content == original
+    if approve:
+        assert len(result["files"]) == 1
+        blank = WordDocument(BytesIO(client.get(result["files"][0]["download_url"]).content))
+        assert not blank.tables and not blank.paragraphs
+    assert client.post(url + "/commands/confirm", json=decision).status_code == 404
+
+
+def test_two_table_deletions_and_empty_copy_share_one_preview(client, monkeypatch):
+    from openpyxl.worksheet.table import Table
+
+    wb = Workbook()
+    sheet = wb.active
+    sheet.title = "Sales"
+    sheet.append(["Item", "Qty", None, "Name", "Amount"])
+    sheet.append(["A", 10, None, "B", 20])
+    for name, ref in [("X", "A1:B2"), ("Y", "D1:E2")]:
+        sheet.add_table(Table(displayName=name, ref=ref))
+    buf = BytesIO()
+    wb.save(buf)
+    sid = client.post("/api/sessions").json()["session_id"]
+    url = f"/api/sessions/{sid}"
+    file_id = client.post(url + "/files", files=[("files", ("sales.xlsx", buf.getvalue()))]).json()["files"][0]["file_id"]
+    args = {"file_id": file_id, "sheet": "Sales"}
+    use_fake_groq(monkeypatch,
+                  tool_call("copy", "table_contents", dict(args, action="duplicate_empty", table_name="X",
+                                                           new_name="BlankX", destination="G1")),
+                  tool_call("del1", "table_contents", dict(args, action="delete_with_values", table_name="X")),
+                  tool_call("del2", "table_contents", dict(args, action="delete_with_values", table_name="Y")),
+                  FakeMessage(content="Created BlankX and removed X and Y."))
+    started = client.post(url + "/commands", json={"command": "Make an empty duplicate of X at G1 called BlankX and delete all of tables X and Y."})
+    pending = wait_for_command(client, sid, started)
+    assert [s["exact"]["table"] for s in pending["confirmation"]["steps"]] == ["X", "X", "Y"]
+    assert "BlankX" in pending["confirmation"]["steps"][0]["detail"]
+    approved = client.post(url + "/commands/confirm", json={"confirmation_id":pending["confirmation_id"],"confirmed":True})
+    result = wait_for_command(client, sid, approved)
+    assert result["status"] == "complete"
+    output = load_workbook(BytesIO(client.get(result["files"][0]["download_url"]).content)).active
+    assert list(output.tables) == ["BlankX"]
+    assert [output[c].value for c in ["A2", "D2", "G1", "H1", "G2"]] == [None, None, "Item", "Qty", None]
+    assert client.post(url + "/undo").json()["status"] == "undone"
+    assert client.get(url + f"/files/{file_id}/download").content == buf.getvalue()
