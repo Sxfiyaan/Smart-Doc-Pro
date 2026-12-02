@@ -59,7 +59,10 @@ class Scope(BaseModel):
             if name in {"word_edit_paragraph", "word_apply_style"} and self.first <= args["index"] + 1 <= self.last:
                 return
         elif args.get("sheet") == self.sheet:
+            if self.kind == "range" and name == "query_table" and args.get("action") == "save_filter":
+                raise ValueError("Saving a filter changes row visibility. Select worksheet scope.")
             if self.kind == "sheet" and name in {
+                "cell_thread", "cell_note", "range_rule", "sheet_protection", "batch_cells", "edit_formulas", "clean_data", "audit_formulas", "query_table",
                 "add_cell_comment", "read_range", "apply_formatting", "update_cells", "clear_cells", "add_formula",
                 "sort", "filter", "create_table", "modify_table", "remove_duplicates",
                 "clear_columns", "clear_rows", "add_column", "delete_column", "delete_columns",
@@ -69,8 +72,13 @@ class Scope(BaseModel):
             addresses = {
                 "read_range": [args.get("cell_range")], "apply_formatting": [args.get("cell_range")],
                 "update_cells": args.get("updates", {}), "clear_cells": args.get("cells", []),
-                "add_formula": [args.get("cell")], "add_cell_comment": [args.get("cell")],
+                "add_formula": [args.get("cell")], "add_cell_comment": [args.get("cell")], "cell_note": [args.get("cell")], "cell_thread": [args.get("cell")],
+                "range_rule": [args.get("cell_range")],
             }.get(name)
+            if name in {"batch_cells", "edit_formulas", "clean_data", "audit_formulas", "query_table"}:
+                addresses = [args.get("cell_range")]
+            if name=="sheet_protection" and args.get("action") in {"lock_range","unlock_range","lock_formulas"}:
+                addresses=[args.get("cell_range")]
             if addresses and self.kind == "range":
                 left, top, right, bottom = bounds(self.selection)
                 for addr in addresses:

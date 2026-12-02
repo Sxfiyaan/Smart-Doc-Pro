@@ -33,3 +33,29 @@ Set the model credentials in .env before starting the server. Open http://127.0.
 The backend resolves scope and routes the prompt to a group of typed tools. Python runs the tool sequence on session-local working copies. For workflows requiring approval, the UI lists the staged operations together. Approval publishes the prepared copies. Cancel discards the command. Undo restores the prior file versions for the whole command.
 
 For example, ask “Duplicate table X with empty rows at G1 as BlankX, then remove X and Y including their values.” The preview identifies the source and destination and lists both deletions. The original upload remains available after approval.
+
+## Excel milestone 2 tools
+
+| Tool | Operations |
+| --- | --- |
+| batch_cells | Fill a numeric series, replace literal text, or update matching values across a bounded range. A null replacement clears matching cells. |
+| edit_formulas | Write or repair a formula across a range with translated relative references, inspect its functions and references for explanation, or convert it to a saved value. Conversion requires usable cached results from a calculated workbook. SmartDoc does not calculate Excel formulas. |
+| audit_formulas | Inspect stored Excel errors, missing worksheets, unresolved names, external workbook references, and cycles among formulas within the selected range on one sheet. External links are flagged for inspection; SmartDoc does not contact their targets. |
+| clean_data | Trim and standardize casing, fill blanks, parse dates with an explicit input format, normalize currency, split/merge selected columns, or parse pasted CSV into cells and optionally a named table. |
+| query_table | Apply AND/OR conditions and stable multi-key ordering to a headered table. Read-only queries return up to 100 matching rows and the total count. In-place sort rewrites the selected rectangle. Saved filters use Excel filter criteria and update row visibility, requiring at least worksheet scope. |
+
+These tools accept XLSX files. For CSV input use workbook export to create XLSX first. Mutations stage on the working copy for combined review. The preview includes before/after samples. Audits, queries and formula explanations do not create edited files.
+
+## Excel milestone 3
+
+| Tool | Supported commands |
+| --- | --- |
+| pivot_summary | Group one column by another using sum, count, average, minimum or maximum. Generate a static summary or a native PivotTable with an embedded cache and a grand total. Reconfigure a SmartDoc pivot by name on its output sheet. Use nonempty text/numeric source data and distinct headers. |
+| edit_chart | Create, replace, restyle or delete bar, line, pie, scatter, combo and waterfall charts. Restyling keeps the existing anchor and references. Combo uses a bar and a line. Waterfalls use floating stacked columns and a hidden data sheet with a snapshot of numeric deltas; the running total must stay nonnegative. |
+| range_rule | Add color scales, icon sets, numeric highlight rules, dropdowns and whole-number or decimal constraints. |
+| what_if | Write Base/Bull/Bear scenarios, one-variable sensitivity results or a bracketed goal-seek result on a fresh worksheet. The evaluator supports numeric constants, same-sheet references, parentheses and the four basic arithmetic operators. Results are snapshots. Baseline cells stay untouched. |
+| cell_thread | Add, reply to and resolve a native Excel threaded comment. Thread operations update the relevant package relationships, person list and comment XML. Workbook rewrites that would discard native threads are restricted. |
+| cell_note | Add or annotate a classic Excel note. For an actual discussion thread use cell_thread. |
+| sheet_protection | Enable/disable passwordless sheet protection, lock/unlock selected cells and mark formula cells locked. Unlock designated input ranges before enabling sheet protection. Password-protected sheets must be unlocked by their owner in Excel. |
+
+A combined workflow can freeze rows, sort the data, add a chart and set an input constraint with one approval. Download the result and use **Undo** to return to the earlier versions. Native-thread encoding follows the [Microsoft threaded comment specification](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/42f9b03d-9662-4204-9783-dbeb324a691c).

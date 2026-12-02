@@ -701,3 +701,47 @@ def test_comment_on_successive_workbook_versions(client, monkeypatch):
         note = book["Employees"][cell].comment
         assert (note.text, note.author) == ("Please verify", "Reviewer")
     assert client.get(f"{url}/files/{file_id}/download").content == original
+
+
+def test_batch_and_formula_changes_share_preview_and_undo(client, monkeypatch):
+    sid, fid, original = upload_workbook(client)
+    url = f"/api/sessions/{sid}"
+    args = {"file_id":fid,"sheet":"Employees"}
+    use_fake_groq(monkeypatch,
+                  tool_call("fill","batch_cells",dict(args,cell_range="B2:B3",action="series",start=1,step=1)),
+                  tool_call("formula","edit_formulas",dict(args,cell_range="C2:C3",action="write",formula="=B2*2")),
+                  FakeMessage(content="Filled the series and added formulas."))
+    pending = wait_for_command(client,sid,client.post(url+"/commands",json={"command":"Number the rows then double each value in C"}))
+    assert [step["exact"]["cell_count"] for step in pending["confirmation"]["steps"]] == [2,2]
+    assert pending["confirmation"]["steps"][0]["exact"]["values"][0] == ["B2",30,1]
+    assert client.get(f"{url}/files/{fid}/download").content == original
+    result = wait_for_command(client,sid,client.post(url+"/commands/confirm",json={"confirmation_id":pending["confirmation_id"],"confirmed":True}))
+    ws = load_workbook(BytesIO(client.get(result["files"][0]["download_url"]).content)).active
+    assert (ws["B3"].value,ws["C3"].value)==(2,"=B3*2")
+    assert client.post(url+"/undo").json()["status"]=="undone"
+
+
+@pytest.mark.parametrize("approve",[True,False])
+def test_three_excel_milestones_in_one_workflow(client,monkeypatch,approve):
+    sid,fid,original=upload_workbook(client)
+    args={"file_id":fid,"sheet":"Employees"}
+    use_fake_groq(monkeypatch,
+        tool_call("freeze","grid_layout",dict(args,action="freeze",cell_range="A3")),
+        tool_call("sort","query_table",dict(args,action="sort",cell_range="A1:B3",order=[{"column":"Age"}])),
+        tool_call("chart","edit_chart",dict(args,action="create",kind="bar",title="Age by name",cell_range="A1:B3")),
+        tool_call("validate","range_rule",dict(args,kind="whole",cell_range="B2:B3",threshold=0)),
+        FakeMessage(content="Prepared the four workbook edits."))
+    url=f"/api/sessions/{sid}"
+    result=wait_for_command(client,sid,client.post(url+"/commands",json={
+        "command":"Freeze 2 rows, sort employees by age, chart age by name, and require positive whole-number ages."}))
+    assert [s["action"] for s in result["confirmation"]["steps"]]==["grid_layout","query_table","edit_chart","range_rule"]
+    assert client.get(f"{url}/files/{fid}/download").content==original
+    final=wait_for_command(client,sid,client.post(url+"/commands/confirm",json={"confirmation_id":result["confirmation_id"],"confirmed":approve}))
+    if approve:
+        ws=load_workbook(BytesIO(client.get(final["files"][0]["download_url"]).content))["Employees"]
+        assert ws.freeze_panes=="A3" and ws["A2"].value=="Ben" and len(ws._charts)==1
+        assert ws.data_validations.dataValidation[0].type=="whole"
+        assert client.post(url+"/undo").json()["status"]=="undone"
+    else:
+        assert final["status"]=="cancelled"
+    assert client.get(f"{url}/files/{fid}/download").content==original

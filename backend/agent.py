@@ -24,6 +24,7 @@ from openpyxl.utils.cell import column_index_from_string, get_column_letter, ran
 
 from backend.session_file import SessionFile
 from backend.tools import generation
+from backend.excel import advanced, reporting
 from backend.excel import workbook as workbook_ops
 from backend.core.scope import Scope
 from backend.core.preview import overwrite_preview
@@ -107,7 +108,7 @@ TOOLS = [
     _tool("word_delete_table_column", "Delete one Word table column. Requires confirmation.", {"file_id": FILE, "table_index": {"type": "integer"}, "column": {"type": "integer"}}, ["file_id", "table_index", "column"]),
 ]
 
-for tool_name, (arguments, description) in workbook_ops.CATALOG.items():
+for tool_name, (arguments, description) in (workbook_ops.CATALOG | advanced.CATALOG | reporting.CATALOG).items():
     TOOLS.append({"type": "function", "function": {"name": tool_name, "description": description,
                                                   "parameters": arguments.model_json_schema()}})
 
@@ -132,7 +133,7 @@ TOOL_GROUPS = {
         "word_delete_table_column",
     ],
     "excel_all": [
-        *workbook_ops.CATALOG,
+        *workbook_ops.CATALOG, *advanced.CATALOG, *reporting.CATALOG,
         "create_workbook",
         "list_sheets", "get_summary", "read_range", "create_table", "modify_table",
         "update_cells", "clear_cells", "clear_columns", "clear_rows", "add_column",
@@ -453,10 +454,10 @@ def _path_for(context: CommandContext, file_id: str) -> Path:
 
 
 def _record_edit(context, file_id, name, action=None):
-    if name == "grid_layout" and action:
+    if name in {"grid_layout", "query_table"} and action:
         name = action
     categories = (
-        ("comment", "comment"), ("table", "table"), ("row", "rows"), ("column", "columns"),
+        ("pivot", "summary"), ("chart", "chart"), ("range_rule", "rules"), ("what_if", "scenario"), ("cell_thread", "comment"), ("cell_note", "comment"), ("protection", "protection"), ("clean_data", "cleaning"), ("filter", "filter"), ("comment", "comment"), ("table", "table"), ("row", "rows"), ("column", "columns"),
         ("sheet", "sheet"), ("formula", "formula"), ("format", "formatting"),
         ("style", "formatting"), ("paragraph", "paragraph"), ("duplicate", "duplicates"),
         ("sort", "sort"), ("document", "document"), ("range", "range"), ("cell", "cells"),
@@ -470,6 +471,23 @@ def _record_edit(context, file_id, name, action=None):
 def _execute(name: str, args: dict[str, Any], context: CommandContext) -> Any:
     if context.scope:
         context.scope.check(name, args)
+    path = context.working_paths.get(args.get("file_id"))
+    if (path and path.suffix.lower() == ".xlsx" and name not in reporting.CATALOG
+            and name not in {"workbook_export", "list_sheets", "get_summary", "read_range", "filter"}
+            and not advanced.readonly(name, args)):
+        from zipfile import ZipFile
+        with ZipFile(path) as package:
+            if any(part.lower().startswith("xl/threadedcomments/") for part in package.namelist()):
+                raise ValueError("This operation cannot preserve native Excel comment threads")
+    if name in reporting.CATALOG:
+        reporting.execute(_path_for(context, args["file_id"]), name, args)
+        _record_edit(context, args["file_id"], name)
+        return {"staged": True}
+    if name in advanced.CATALOG:
+        result = advanced.execute(_path_for(context, args["file_id"]), name, args)
+        if not advanced.readonly(name, args):
+            _record_edit(context, args["file_id"], name, args.get("action"))
+        return result
     if name in workbook_ops.CATALOG:
         spec = workbook_ops.CATALOG[name][0].model_validate(args)
         path = _path_for(context, spec.file_id)
@@ -1140,9 +1158,15 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
                 confirmation = None
             step = _describe_step(session, context, name, args, confirmation)
             result = _execute(name, dict(args), context)
+            if step and name in advanced.CATALOG:
+                step["exact"] = {"headers":["Cell", "Before", "After"], "values": result["sample"],
+                                 "cell_count":result["changed_cells"], "range":args["cell_range"],
+                                 "sample_truncated":result["changed_cells"] > 8}
+                if "hidden_rows" in result:
+                    step["detail"] += f". {result['hidden_rows']} data rows will be hidden."
             if step:
                 context.staged_steps.append(step)
-                context.needs_review |= bool(confirmation or (name in workbook_ops.CATALOG and name != "add_cell_comment") or name in
+                context.needs_review |= bool(confirmation or name in reporting.CATALOG or name in advanced.CATALOG or (name in workbook_ops.CATALOG and name != "add_cell_comment") or name in
                                              {"sort", "rename_sheet", "create_table", "modify_table",
                                               "add_row", "add_column", "word_add_table_row", "word_add_table_column"})
             if name in (*TOOL_GROUPS["create"], "draft_from_template"):
@@ -1153,7 +1177,7 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
             context.messages.append({"role": "tool", "tool_call_id": call["id"], "name": name,
                                      "content": json.dumps(content, default=str)})
         except Exception as exc:
-            if context.staged_steps or name in workbook_ops.CATALOG:
+            if context.staged_steps or name in workbook_ops.CATALOG or name in advanced.CATALOG or name in reporting.CATALOG:
                 raise ValueError(f"Workflow discarded because {name} failed: {exc}") from exc
             context.activity.append({"tool": name, "detail": f"Tool error: {exc}"})
             context.messages.append({"role": "tool", "tool_call_id": call["id"], "name": name,
@@ -1164,6 +1188,8 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
 
 
 def _describe_step(session, context, name, args, confirmation):
+    if name in advanced.CATALOG and advanced.readonly(name,args):
+        return None
     if confirmation:
         return confirmation
     if name in {"list_sheets", "get_summary", "read_range", "filter", "word_read_document"} or (
