@@ -29,7 +29,7 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_FILES_PER_UPLOAD = 20
 MAX_BATCH_BYTES = 100 * 1024 * 1024
 SESSION_TTL_SECONDS = 60 * 60
-SUPPORTED_EXTENSIONS = {".xlsx", ".csv", ".docx", ".txt"}
+SUPPORTED_EXTENSIONS = {".xlsx", ".csv", ".docx"}
 STORAGE_ROOT = Path(tempfile.gettempdir()) / "smartdoc-sessions"
 FRONTEND_DIR = Path(__file__).resolve().parents[1] / "frontend"
 

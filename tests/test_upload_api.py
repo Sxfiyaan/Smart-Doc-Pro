@@ -25,11 +25,11 @@ def test_upload_list_download_and_delete(client: TestClient):
     session_id = create_session(client)
     response = client.post(
         f"/api/sessions/{session_id}/files",
-        files=[("files", ("report.txt", b"hello", "text/plain"))],
+        files=[("files", ("report.csv", b"hello", "text/plain"))],
     )
     assert response.status_code == 201
     uploaded = response.json()["files"][0]
-    assert uploaded["file_name"] == "report.txt"
+    assert uploaded["file_name"] == "report.csv"
     assert uploaded["size"] == 5
     listed = client.get(f"/api/sessions/{session_id}/files").json()["files"]
     assert len(listed) == 1
@@ -42,7 +42,7 @@ def test_upload_list_download_and_delete(client: TestClient):
     )
     assert download.status_code == 200
     assert download.content == b"hello"
-    assert "report.txt" in download.headers["content-disposition"]
+    assert "report.csv" in download.headers["content-disposition"]
 
     directory = main.sessions[session_id].directory
     assert client.delete(f"/api/sessions/{session_id}").status_code == 204
@@ -91,7 +91,7 @@ def test_filename_is_sanitized_and_storage_is_isolated(client: TestClient):
     session_b = create_session(client)
     response = client.post(
         f"/api/sessions/{session_a}/files",
-        files=[("files", ("../../payroll 😀.txt", b"data", "text/plain"))],
+        files=[("files", ("../../payroll 😀.csv", b"data", "text/plain"))],
     )
     assert response.status_code == 201
     item = response.json()["files"][0]
@@ -99,13 +99,14 @@ def test_filename_is_sanitized_and_storage_is_isolated(client: TestClient):
     assert client.get(f"/api/sessions/{session_b}/files").json()["files"] == []
 
 
-def test_rejects_unsupported_extension_without_storing_files(client: TestClient):
+@pytest.mark.parametrize("filename", ["program.exe", "notes.txt"])
+def test_rejects_unsupported_extension_without_storing_files(client: TestClient, filename):
     session_id = create_session(client)
     response = client.post(
         f"/api/sessions/{session_id}/files",
         files=[
-            ("files", ("ok.txt", b"valid", "text/plain")),
-            ("files", ("program.exe", b"no", "application/octet-stream")),
+            ("files", ("ok.csv", b"valid", "text/plain")),
+            ("files", (filename, b"no", "application/octet-stream")),
         ],
     )
     assert response.status_code == 415
@@ -118,7 +119,7 @@ def test_rejects_oversize_file_and_removes_partial_upload(client: TestClient):
     too_large = io.BytesIO(b"x" * (main.MAX_FILE_BYTES + 1))
     response = client.post(
         f"/api/sessions/{session_id}/files",
-        files=[("files", ("large.txt", too_large, "text/plain"))],
+        files=[("files", ("large.csv", too_large, "text/plain"))],
     )
     assert response.status_code == 413
     assert client.get(f"/api/sessions/{session_id}/files").json()["files"] == []
@@ -131,7 +132,7 @@ def test_rejects_batch_over_aggregate_limit_atomically(client: TestClient):
     response = client.post(
         f"/api/sessions/{session_id}/files",
         files=[
-            ("files", (f"{index}.txt", io.BytesIO(bytes([index]) * size), "text/plain"))
+            ("files", (f"{index}.csv", io.BytesIO(bytes([index]) * size), "text/plain"))
             for index in range(6)
         ],
     )

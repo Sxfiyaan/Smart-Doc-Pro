@@ -104,6 +104,37 @@ def use_fake_groq(monkeypatch, *messages):
     monkeypatch.setattr(agent, "_model_client", lambda: (fake.chat.completions.create, "test-model"))
 
 
+def test_failed_publish_removes_generated_outputs(client, monkeypatch):
+    session_id, file_id, _ = upload_workbook(client)
+    session = main.sessions[session_id]
+    context = agent.start_command(session, "Generate workbooks", output_format="xlsx")
+    for name in ("first", "second"):
+        path = context.work_dir / f"{name}.xlsx"
+        path.write_bytes(xlsx_bytes())
+        context.working_paths[name] = path
+        context.generated_ids.append(name)
+
+    original_files = session.files.copy()
+    original_paths = set(session.directory.iterdir())
+    copy = agent.shutil.copy2
+
+    def fail_second_copy(source, destination):
+        if source == context.working_paths["second"]:
+            destination.write_bytes(b"partial")
+            raise OSError("second copy failed")
+        return copy(source, destination)
+
+    monkeypatch.setattr(agent.shutil, "copy2", fail_second_copy)
+    with pytest.raises(OSError, match="second copy failed"):
+        agent._commit_result(session, context, "Generated workbooks")
+
+    assert session.files == original_files
+    assert session.current_file_ids == [file_id]
+    assert session.undo_history == []
+    assert session.chat_history == []
+    assert set(session.directory.iterdir()) == original_paths
+
+
 def test_clear_range_language_uses_the_correct_axis():
     name, args = agent._normalize_tool_request(
         "delete_rows", {"file_id": "file", "sheet": "Data", "rows": "5:8"},

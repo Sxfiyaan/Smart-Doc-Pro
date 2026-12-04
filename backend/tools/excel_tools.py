@@ -604,13 +604,19 @@ def delete_sheet(file_path: str | Path, sheet: str) -> None:
         wb.close()
 
 
+def validate_sheet_name(name: str) -> None:
+    if not name or not name.strip() or len(name) > 31 or re.search(r"[\\/*?:\[\]]", name):
+        raise ExcelToolError("Sheet names must be 1–31 characters and cannot be blank or contain \\ / * ? : [ ]")
+    if name.casefold() == "history" or name.startswith("'") or name.endswith("'"):
+        raise ExcelToolError("Sheet names cannot be History or start or end with an apostrophe")
+
+
 def rename_sheet(file_path: str | Path, sheet: str, new_name: str) -> str:
     path = _path(file_path)
     wb = _workbook(path)
     try:
         ws = _get_sheet(wb, sheet)
-        if not new_name or len(new_name) > 31 or re.search(r"[\\/*?:\[\]]", new_name):
-            raise ExcelToolError("Sheet names must be 1–31 characters and cannot contain \\ / * ? : [ ]")
+        validate_sheet_name(new_name)
         if new_name in wb.sheetnames and new_name != sheet:
             raise ExcelToolError(f"Sheet '{new_name}' already exists")
         ws.title = new_name

@@ -7,13 +7,14 @@ from xml.sax.saxutils import escape
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
-from openpyxl.formula.translate import Translator
+from openpyxl.formula.translate import Translator, TranslatorError
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.table import Table
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.core.scope import bounds
+from backend.tools.excel_tools import validate_sheet_name
 
 
 class Target(BaseModel):
@@ -116,6 +117,8 @@ def output(path, dest, spec):
             from reportlab.lib.styles import getSampleStyleSheet
             style = getSampleStyleSheet()["BodyText"]
             data = [[Paragraph(escape(str(v)) if v is not None else "", style) for v in row] for row in rows]
+            if not data:
+                raise ValueError("The file has no data to export to PDF")
             SimpleDocTemplate(str(dest)).build([LongTable(data, repeatRows=1)])
     finally:
         wb.close()
@@ -123,6 +126,7 @@ def output(path, dest, spec):
 
 def manage(wb, spec):
     if spec.action == "create":
+        validate_sheet_name(spec.sheet)
         if spec.sheet.casefold() in {n.casefold() for n in wb.sheetnames}:
             raise ValueError("Worksheet already exists")
         wb.create_sheet(spec.sheet)
@@ -131,10 +135,12 @@ def manage(wb, spec):
     if spec.action == "duplicate":
         if not spec.new_name or spec.new_name.casefold() in {n.casefold() for n in wb.sheetnames}:
             raise ValueError("Supply an unused worksheet name")
+        validate_sheet_name(spec.new_name)
         if ws._charts or ws._images:
             raise ValueError("Copying a worksheet containing drawings is unsupported")
         clone = wb.copy_worksheet(ws)
         clone.title = spec.new_name
+        clone.data_validations = deepcopy(ws.data_validations)
         for original in ws.tables.values():
             duplicate = deepcopy(original)
             number = 1
@@ -162,13 +168,37 @@ def grid(ws, spec):
     if action in {"freeze", "unfreeze"}:
         ws.freeze_panes = None if action == "unfreeze" else ws.cell(y,x)
     elif action == "merge":
+        selection = CellRange(spec.cell_range)
+        if any(not selection.isdisjoint(merged) for merged in ws.merged_cells.ranges):
+            raise ValueError("Range overlaps an existing merged range")
+        if any(ws.cell(row, col).value is not None for row, col in selection.cells
+               if (row, col) != (y, x)):
+            raise ValueError("Only the top-left cell may contain data when merging")
         ws.merge_cells(spec.cell_range)
     elif action == "unmerge":
         ws.unmerge_cells(spec.cell_range)
     elif action == "move":
         dx, dy, _, _ = area(spec.destination)
         bounds(f"{get_column_letter(dx+xx-x)}{dy+yy-y}")
+        if (dx, dy) == (x, y):
+            return
+        selection = CellRange(spec.cell_range)
+        moved_merges = [r for r in ws.merged_cells.ranges if not selection.isdisjoint(r)]
+        if any(not selection.issuperset(r) for r in moved_merges):
+            raise ValueError("Select the entire merged range to move it")
+        for row in range(dy, dy+yy-y+1):
+            for col in range(dx, dx+xx-x+1):
+                if x <= col <= xx and y <= row <= yy:
+                    continue
+                cell = ws.cell(row, col)
+                if cell.value is not None or cell.coordinate in ws.merged_cells:
+                    raise ValueError("Destination contains data or merged cells")
         ws.move_range(spec.cell_range, rows=dy-y, cols=dx-x, translate=True)
+        # Remove all old coordinates before shifting any ranges into overlapping positions.
+        ws.merged_cells.ranges.difference_update(moved_merges)
+        for merged in moved_merges:
+            merged.shift(col_shift=dx-x, row_shift=dy-y)
+            ws.merged_cells.add(merged)
     elif action in {"height", "hide_rows", "show_rows", "group_rows"}:
         for i in range(y, yy+1):
             dim = ws.row_dimensions[i]
@@ -212,7 +242,11 @@ def transfer(wb, spec):
             elif spec.mode == "link":
                 dst.value = f"={quote_sheetname(ws.title)}!{src.coordinate}"
             else:
-                dst.value = Translator(src.value, origin=src.coordinate).translate_formula(dst.coordinate) if src.data_type=="f" else src.value
+                try:
+                    dst.value = Translator(src.value, origin=src.coordinate).translate_formula(dst.coordinate) if src.data_type=="f" else src.value
+                except TranslatorError as exc:
+                    raise ValueError(f"A relative formula in {src.coordinate} would refer outside the worksheet "
+                                     "at the destination. Choose a different destination or use mode=link") from exc
                 dst._style = copy(src._style)
                 dst.comment = copy(src.comment)
     if spec.mode == "compare":
@@ -255,13 +289,15 @@ def consolidate(wb, spec):
         ws = wb[title]
         area(ws.calculate_dimension())
         columns = [c.value for c in ws[1]]
+        while columns and columns[-1] is None:
+            columns.pop()
         if header is None:
             header = columns
             master.append(header)
         elif columns != header:
             raise ValueError("Source worksheet headers must match")
         for row in ws.iter_rows(min_row=2):
-            master.append([f"={quote_sheetname(title)}!{c.coordinate}" for c in row])
+            master.append([f"={quote_sheetname(title)}!{c.coordinate}" for c in row[:len(header)]])
 
 
 def edit(path, name, spec):

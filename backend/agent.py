@@ -1236,32 +1236,40 @@ def _commit_result(session, context: CommandContext, summary: str) -> dict[str, 
     created: list[str] = []
     replacements: dict[str, str] = {}
     generated_outputs: list[str] = []
-    for old_id, labels in context.edit_labels.items():
-        if old_id in context.generated_ids:
-            continue
-        old = session.files[old_id]
-        path = context.working_paths[old_id]
-        new_id = uuid.uuid4().hex
-        output_path = session.directory / f"{new_id}{old.path.suffix.lower()}"
-        shutil.copy2(path, output_path)
-        output = type(old)(new_id, f"edited-{'&'.join(labels[:2])}{old.path.suffix.lower()}",
-                           output_path, output_path.stat().st_size, True)
-        session.files[new_id] = output
-        replacements[old_id] = new_id
-        created.append(new_id)
-    for generated_id in context.generated_ids:
-        temp_path = context.working_paths[generated_id]
-        new_id = uuid.uuid4().hex
-        suffix = temp_path.suffix.lower()
-        output_path = session.directory / f"{new_id}{suffix}"
-        shutil.copy2(temp_path, output_path)
-        display_name = context.generated_names.get(generated_id, f"merged{suffix}")
-        if labels := context.edit_labels.get(generated_id):
-            display_name = f"edited-{'&'.join(labels[:2])}{suffix}"
-        output = SessionFile(new_id, display_name, output_path, output_path.stat().st_size, True)
-        session.files[new_id] = output
-        created.append(new_id)
-        generated_outputs.append(new_id)
+    output_path = None
+    try:
+        for old_id, labels in context.edit_labels.items():
+            if old_id in context.generated_ids:
+                continue
+            old = session.files[old_id]
+            path = context.working_paths[old_id]
+            new_id = uuid.uuid4().hex
+            output_path = session.directory / f"{new_id}{old.path.suffix.lower()}"
+            shutil.copy2(path, output_path)
+            output = type(old)(new_id, f"edited-{'&'.join(labels[:2])}{old.path.suffix.lower()}",
+                               output_path, output_path.stat().st_size, True)
+            session.files[new_id] = output
+            replacements[old_id] = new_id
+            created.append(new_id)
+        for generated_id in context.generated_ids:
+            temp_path = context.working_paths[generated_id]
+            new_id = uuid.uuid4().hex
+            suffix = temp_path.suffix.lower()
+            output_path = session.directory / f"{new_id}{suffix}"
+            shutil.copy2(temp_path, output_path)
+            display_name = context.generated_names.get(generated_id, f"merged{suffix}")
+            if labels := context.edit_labels.get(generated_id):
+                display_name = f"edited-{'&'.join(labels[:2])}{suffix}"
+            output = SessionFile(new_id, display_name, output_path, output_path.stat().st_size, True)
+            session.files[new_id] = output
+            created.append(new_id)
+            generated_outputs.append(new_id)
+    except Exception:
+        for file_id in created:
+            session.files.pop(file_id).path.unlink(missing_ok=True)
+        if output_path is not None:
+            output_path.unlink(missing_ok=True)
+        raise
     current = [replacements.get(file_id, file_id) for file_id in previous
                if file_id not in context.consumed_ids]
     current.extend(generated_outputs)
