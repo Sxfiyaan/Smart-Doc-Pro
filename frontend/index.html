@@ -109,8 +109,8 @@
     <div id="drop" tabindex="0" role="button" aria-label="Choose or drop Excel, CSV, or Word files">
       <div class="drop-inner"><span class="upload-orb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/><path d="M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg></span>
       <strong>Drop Excel, CSV, or Word files here</strong><br><span class="muted">or use Add files · 20 MB per file</span>
-      <span class="file-types">Your files are inspected in a private session.</span></div>
-      <input id="picker" type="file" multiple accept=".xlsx,.csv,.docx" hidden>
+      <span class="file-types">Markdown and text-based PDFs can also be imported into Word.</span></div>
+      <input id="picker" type="file" multiple accept=".xlsx,.csv,.docx,.md,.pdf" hidden>
     </div>
     <div class="row" style="margin-top:13px"><button id="add-files" class="secondary" type="button">Add more files</button><span class="muted">Your originals stay untouched.</span></div>
     <ul id="files"></ul><p id="upload-status" class="status" aria-live="polite">Starting session…</p>
@@ -304,7 +304,7 @@
     const content = document.createElement('strong'); content.textContent = value;
     fact.append(name, content); root.append(fact);
   }
-  function addPreviewTable(root, headers, rows) {
+  function addPreviewTable(root, headers, rows, showAll = false) {
     if (!Array.isArray(rows) || !rows.length) return;
     const wrapper = document.createElement('div'); wrapper.className = 'confirmation-preview';
     const table = document.createElement('table'), thead = document.createElement('thead'), head = document.createElement('tr');
@@ -312,7 +312,7 @@
     safeHeaders.forEach(value => { const th = document.createElement('th'); th.textContent = displayValue(value); head.append(th); });
     thead.append(head); table.append(thead);
     const body = document.createElement('tbody');
-    rows.slice(0, 8).forEach(row => { const tr = document.createElement('tr'); (Array.isArray(row) ? row : [row]).forEach(value => { const td = document.createElement('td'); td.textContent = displayValue(value); tr.append(td); }); body.append(tr); });
+    (showAll ? rows : rows.slice(0, 8)).forEach(row => { const tr = document.createElement('tr'); (Array.isArray(row) ? row : [row]).forEach(value => { const td = document.createElement('td'); td.textContent = displayValue(value); tr.append(td); }); body.append(tr); });
     table.append(body); wrapper.append(table); root.append(wrapper);
   }
   function renderConfirmation(confirmation) {
@@ -346,7 +346,7 @@
     if (rows?.length) {
       const label = document.createElement('p'); label.className = 'muted';
       label.textContent = exact.sample_truncated ? 'Preview of the first 8 affected rows:' : 'Affected data:';
-      root.append(label); addPreviewTable(root, headers, rows);
+      root.append(label); addPreviewTable(root, headers, rows, confirmation.action?.startsWith('word_'));
     }
   }
   async function removeFile(row) {

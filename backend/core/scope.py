@@ -5,7 +5,7 @@ from typing import Literal
 from docx import Document
 from openpyxl import load_workbook
 from openpyxl.utils.cell import range_boundaries
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 
 class Scope(BaseModel):
@@ -16,6 +16,7 @@ class Scope(BaseModel):
     selection: str | None = None
     first: int = Field(default=1, ge=1)
     last: int = Field(default=1, ge=1)
+    _word_section: int | None = PrivateAttr(default=None)
 
     def resolve(self, path: Path):
         if self.kind == "file":
@@ -34,7 +35,8 @@ class Scope(BaseModel):
             return self
         if path.suffix.lower() != ".docx":
             raise ValueError("Paragraph and section scopes require a Word document")
-        paragraphs = Document(path).paragraphs
+        document = Document(path)
+        paragraphs = document.paragraphs
         if self.kind == "section":
             section = 1
             indexes = []
@@ -43,9 +45,12 @@ class Scope(BaseModel):
                     indexes.append(index)
                 if paragraph._p.xpath("./w:pPr/w:sectPr"):
                     section += 1
-            if not indexes:
-                raise ValueError("Section has no selectable paragraphs")
-            return self.model_copy(update={"kind": "paragraphs", "first": indexes[0], "last": indexes[-1]})
+            if self.first > len(document.sections):
+                raise ValueError("Select an existing Word section")
+            resolved = self.model_copy(update={"kind": "paragraphs", "first": indexes[0] if indexes else 1,
+                                               "last": indexes[-1] if indexes else 0})
+            resolved._word_section = self.first - 1
+            return resolved
         if not self.first <= self.last <= len(paragraphs):
             raise ValueError("Paragraph selection is outside the document")
         return self
@@ -56,6 +61,18 @@ class Scope(BaseModel):
         if self.kind == "file":
             return
         if self.kind == "paragraphs":
+            if self._word_section is not None and args.get("section") == self._word_section:
+                if name == "word_structure" and args.get("action") in {"jump", "layout"} and "page" not in args:
+                    return
+                if name == "word_running_content" and args.get("variant") != "even":
+                    return
+            index = args.get("paragraph")
+            if isinstance(index, int) and self.first <= index+1 <= self.last:
+                if name == "word_format" and args.get("target") in {"text", "paragraph"}:
+                    return
+                if name == "word_outline" and (args.get("action") != "move" or
+                        self.first <= args.get("destination", -1)+1 <= self.last):
+                    return
             if name in {"word_edit_paragraph", "word_apply_style"} and self.first <= args["index"] + 1 <= self.last:
                 return
         elif args.get("sheet") == self.sheet:

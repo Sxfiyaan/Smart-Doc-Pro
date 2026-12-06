@@ -75,16 +75,27 @@ def _table_values(table: Table, limit: int = 10) -> list[list[str]]:
     return [[cell.text for cell in row.cells] for row in table.rows[:limit]]
 
 
-def read_document(file_path: str | Path) -> dict[str, Any]:
+def read_document(file_path: str | Path, paragraph_bounds: tuple[int, int] | None = None) -> dict[str, Any]:
     """Return a compact, stable summary that lets the agent address document content."""
     _, document = _document(file_path)
     paragraphs = []
     headings = []
-    for index, paragraph in enumerate(document.paragraphs):
+    body = document.paragraphs
+    start, end = paragraph_bounds if paragraph_bounds is not None else (0, len(body))
+    style_names = {}
+    for index, paragraph in enumerate(body[start:end], start):
+        style_id = paragraph._p.style
+        if style_id not in style_names:
+            style_names[style_id] = paragraph.style.name
+        style = style_names[style_id]
+        is_heading = style.lower().startswith("heading")
+        if index >= start+60 and not is_heading:
+            continue
         text = paragraph.text.strip()
-        entry = {"index": index, "text": text, "style": paragraph.style.name}
-        paragraphs.append(entry)
-        if paragraph.style.name.lower().startswith("heading"):
+        entry = {"index": index, "text": text, "style": style}
+        if index < start+60:
+            paragraphs.append(entry)
+        if is_heading:
             headings.append(entry)
     tables = [{
         "index": index,
@@ -92,12 +103,12 @@ def read_document(file_path: str | Path) -> dict[str, Any]:
         "columns": len(table.columns),
         "sample_rows": _table_values(table),
         "sample_truncated": len(table.rows) > 10,
-    } for index, table in enumerate(document.tables)]
+    } for index, table in enumerate(document.tables) if paragraph_bounds is None]
     return {
         "file_name": Path(file_path).name,
-        "paragraph_count": len(document.paragraphs),
-        "paragraphs": paragraphs[:60],
-        "paragraphs_truncated": len(paragraphs) > 60,
+        "paragraph_count": end-start,
+        "paragraphs": paragraphs,
+        "paragraphs_truncated": end-start > 60,
         "headings": headings,
         "tables": tables,
     }
@@ -474,6 +485,15 @@ def delete_table(file_path: str | Path, table_index: int) -> None:
 def destructive_preview(file_path: str | Path, operation: str, args: dict[str, Any]) -> dict[str, Any]:
     """Return only the exact content a user should review before destructive edits."""
     _, document = _document(file_path)
+    if operation == "clear_document":
+        values = [["Body", document.element.body.xml]]
+        for part in document.part.package.parts:
+            name = str(part.partname)
+            if name.startswith(("/word/header", "/word/footer", "/word/comments", "/word/footnotes", "/word/endnotes")):
+                values.append([name, part.blob.decode("utf-8-sig")])
+            elif name.startswith(("/word/media/", "/word/embeddings/")):
+                values.append([name, f"{len(part.blob)} bytes"])
+        return {"headers": ["Content to clear", "Current value"], "values": values}
     if operation == "delete_paragraph":
         index = args["index"]
         paragraph = _paragraph(document, index)
@@ -481,8 +501,9 @@ def destructive_preview(file_path: str | Path, operation: str, args: dict[str, A
     if operation == "delete_table":
         index = args["table_index"]
         table = _table(document, index)
+        values = _table_values(table, len(table.rows))
         return {"table_index": index, "rows": len(table.rows), "columns": len(table.columns),
-                "sample_rows": _table_values(table), "sample_truncated": len(table.rows) > 10}
+                "sample_rows": values[:10], "values": values, "sample_truncated": False}
     table = _table(document, args["table_index"])
     if operation == "delete_table_row":
         row = args["row"]

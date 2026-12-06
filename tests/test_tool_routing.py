@@ -53,3 +53,17 @@ def test_routes_session_file_objects_and_does_not_misroute_row_append():
 def test_in_file_merge_requests_keep_the_full_format_tool_group():
     assert agent.route("merge cells A1:B2", ["a.xlsx", "b.xlsx"]) == ("excel_all", False)
     assert agent.route("merge the tables in both reports", ["a.docx", "b.docx"]) == ("word_all", False)
+
+
+def test_word_structure_and_formatting_routes():
+    for prompt, tool in [("Make the appendix landscape", "word_structure"),
+                         ("Put a page number in the footer", "word_running_content"),
+                         ("Make the headings navy", "word_format"),
+                         ("Insert a clickable contents page", "word_toc"),
+                         ("Set the author to Ada", "word_metadata")]:
+        group, _ = agent.route(prompt, ["brief.docx"])
+        assert tool in _names(group)
+    assert agent.route("Create a blank Word document", []) == ("word_blank", False)
+    assert "word_file" in _names(agent.route("Import this as Word", ["notes.md"])[0])
+    assert "word_file" in _names(agent.route("Create a byte-for-byte copy from this template", ["brief.docx"])[0])
+    assert agent.route("Use the spreadsheet to revise the document", ["data.xlsx","brief.docx"]) == ("full", False)

@@ -30,6 +30,8 @@ from backend.core.scope import Scope
 from backend.core.preview import overwrite_preview
 from backend.tools import excel_tools as excel
 from backend.tools import word_tools as word
+from backend.word import structure as word_ops
+from backend.word.formats import output as word_output
 
 groq_usage = import_module("groq usage.tracker")
 
@@ -108,7 +110,9 @@ TOOLS = [
     _tool("word_delete_table_column", "Delete one Word table column. Requires confirmation.", {"file_id": FILE, "table_index": {"type": "integer"}, "column": {"type": "integer"}}, ["file_id", "table_index", "column"]),
 ]
 
-for tool_name, (arguments, description) in (workbook_ops.CATALOG | advanced.CATALOG | reporting.CATALOG).items():
+DESTRUCTIVE_TOOLS.update({"word_structure", "word_running_content"})
+
+for tool_name, (arguments, description) in (workbook_ops.CATALOG | advanced.CATALOG | reporting.CATALOG | word_ops.CATALOG).items():
     TOOLS.append({"type": "function", "function": {"name": tool_name, "description": description,
                                                   "parameters": arguments.model_json_schema()}})
 
@@ -121,10 +125,12 @@ TOOL_GROUPS = {
     "create": ["create_document", "create_workbook"],
     "docx": ["create_document"],
     "xlsx": ["create_workbook"],
-    "template": ["draft_from_template"],
+    "template": ["draft_from_template", "word_file"],
+    "word_blank": ["word_file"],
     "merge_excel": ["merge_files"],
     "merge_word": ["word_merge_documents"],
     "word_all": [
+        *word_ops.CATALOG,
         "create_document", "draft_from_template",
         "word_merge_documents", "word_read_document", "word_insert_paragraph",
         "word_edit_paragraph", "word_apply_style", "word_delete_paragraph", "word_clear_document",
@@ -143,7 +149,7 @@ TOOL_GROUPS = {
     ],
 }
 FULL_TOOL_SET = ALL_TOOL_NAMES
-SUPPORTED_WORD_EXTENSIONS = {"docx"}
+SUPPORTED_WORD_EXTENSIONS = {"docx", "md", "pdf"}
 SUPPORTED_EXCEL_EXTENSIONS = {"xlsx", "csv"}
 MERGE_RE = re.compile(
     r"\b(?:merge|combine|join)\b|\bappend\s+(?:(?:the|all|these|those)\s+)?(?:files?|documents?|workbooks?)\b",
@@ -170,6 +176,8 @@ def file_kinds(files: list[Any]) -> tuple[bool, bool, bool]:
 def route(command: str, files: list[Any]) -> tuple[str, bool]:
     """Select only tools compatible with uploaded files; mixed/unknown inputs fall back safely."""
     if not files:
+        if re.search(r"\b(?:blank|empty)\s+(?:Word\s+)?(?:document|docx)\b", command, re.I):
+            return "word_blank", False
         return "create", False
     has_word, has_excel, has_unknown = file_kinds(files)
     if has_word and re.search(r"\b(?:use|using|follow|based on|refer(?:ence)?|from)\b.*\btemplate\b", command, re.I | re.S):
@@ -276,12 +284,15 @@ def _ollama_completion(*, model, messages, max_completion_tokens, temperature,
     })
 
 
-def _summary_for_ids(session, file_ids: list[str]) -> list[dict[str, Any]]:
+def _summary_for_ids(session, file_ids: list[str], paragraph_bounds=None) -> list[dict[str, Any]]:
     summaries = []
     for file_id in file_ids:
         item = session.files[file_id]
         try:
-            summary = word.read_document(item.path) if item.path.suffix.lower() == ".docx" else excel.get_summary(item.path)
+            if item.path.suffix.lower() in {".md", ".pdf"}:
+                summary = {"import_format": item.path.suffix[1:], "size_bytes": item.size}
+            else:
+                summary = word.read_document(item.path, paragraph_bounds) if item.path.suffix.lower() == ".docx" else excel.get_summary(item.path)
         except Exception as exc:
             summary = {"error": str(exc)}
         summaries.append({"file_id": file_id, "file_name": item.display_name,
@@ -297,6 +308,9 @@ def inspect_session(session) -> dict[str, Any]:
     file_description = json.dumps(files, ensure_ascii=False, default=str)
     fallback_lines = []
     for entry in files:
+        if "import_format" in entry["summary"]:
+            fallback_lines.append(f"{entry['file_name']} can be imported into Word.")
+            continue
         if "paragraph_count" in entry["summary"]:
             summary = entry["summary"]
             fallback_lines.append(
@@ -369,6 +383,8 @@ def start_command(session, command: str, output_format: str | None = None, scope
         scope = scope.resolve(session.files[scope.file_id].path)
         input_ids = [scope.file_id]
     tool_group = output_format or route(command, [session.files[key] for key in input_ids])[0]
+    if output_format == "docx" and route(command, [])[0] == "word_blank":
+        tool_group = "word_blank"
     work_dir = session.directory / f"command-{uuid.uuid4().hex}"
     work_dir.mkdir(parents=True, exist_ok=False)
     working_paths: dict[str, Path] = {}
@@ -377,8 +393,9 @@ def start_command(session, command: str, output_format: str | None = None, scope
         path = work_dir / f"{file_id}{item.path.suffix.lower()}"
         shutil.copy2(item.path, path)
         working_paths[file_id] = path
-    summaries = _summary_for_ids(session, input_ids)
-    history = [] if output_format else list(session.chat_history[-MAX_CHAT_HISTORY_MESSAGES:])
+    paragraph_bounds = (scope.first-1, scope.last) if scope and scope.kind == "paragraphs" else None
+    summaries = _summary_for_ids(session, input_ids, paragraph_bounds)
+    history = [] if output_format or paragraph_bounds else list(session.chat_history[-MAX_CHAT_HISTORY_MESSAGES:])
     system_content = (
             "You are SmartDoc, an Excel, CSV, and Word editing agent. Use only the supplied tools; never invent file IDs. "
             "Use the file summaries to resolve references. Ask a short clarifying question if the target or meaning is ambiguous. "
@@ -408,15 +425,25 @@ def start_command(session, command: str, output_format: str | None = None, scope
                           "creation tool once with the finished content. Respect the requested topic, format and length. "
                           "No upload is needed. If the user asks to edit a missing source, ask them to upload it. "
                           "For a question or clarification, reply directly.")
+    elif tool_group == "word_all":
+        system_content = ("Use the registered Word tools and file IDs to carry out the request on the working copy. "
+                          "All tool indexes are zero-based. Inspect structure when needed. For rendered page "
+                          "numbers explain that only explicit page blocks can be addressed. For an ambiguous "
+                          "section deletion ask whether to remove the break or the section and its contents. "
+                          "Use word_format for rich text or style updates and preserve verbatim requested text. "
+                          "To merge documents use word_merge_documents with the source IDs in order.")
     elif tool_group == "template":
         system_content = ("Draft a new Word file using the named template. Use the supplied summaries to select "
                           "its file ID, match exact source text, and preserve its structure. Add styled paragraphs "
                           "if more space is needed. Call draft_from_template once with the finished content. "
+                          "For an exact copy with no content changes use word_file with action clone. "
                           "Ask which file to use if the template is ambiguous.")
     system_content += " Plan all requested steps on the private working copy before finishing. Approval happens once after planning. To duplicate an empty table, use table_contents before deleting its source. Ask which table to duplicate if ambiguous."
     current_request = f"Current files and summaries:\n{json.dumps(summaries, ensure_ascii=False, default=str)}\n\nUser: {command}"
     if scope:
         system_content += " Enforce this user-selected scope: " + scope.model_dump_json(exclude_none=True)
+        if scope._word_section is not None:
+            system_content += f" Target Word section index {scope._word_section}."
     messages = [{"role": "system", "content": system_content}, *history,
                 {"role": "user", "content": current_request}]
     prompt_component_chars = {
@@ -472,6 +499,24 @@ def _execute(name: str, args: dict[str, Any], context: CommandContext) -> Any:
     if context.scope:
         context.scope.check(name, args)
     path = context.working_paths.get(args.get("file_id"))
+    if name in word_ops.CATALOG:
+        spec = word_ops.CATALOG[name][0].model_validate(args)
+        if name == "word_file":
+            source = _path_for(context, spec.file_id) if spec.file_id else None
+            new_id = uuid.uuid4().hex
+            dest = context.work_dir / (new_id + "." + spec.format)
+            word_output(source, dest, spec)
+            context.working_paths[new_id] = dest
+            context.generated_ids.append(new_id)
+            context.generated_names[new_id] = f"document-{spec.action}.{spec.format}"
+            result = {"file_id": new_id, "file_name": context.generated_names[new_id]}
+        else:
+            result = word_ops.edit(_path_for(context, spec.file_id), name, spec)
+            if not word_ops.readonly(name, args):
+                _record_edit(context, spec.file_id, name)
+        context.activity.append({"tool": name, "detail": name.replace("_", " "), "target": args,
+                                 "command_id": context.command_id, "command": context.command})
+        return result
     if (path and path.suffix.lower() == ".xlsx" and name not in reporting.CATALOG
             and name not in {"workbook_export", "list_sheets", "get_summary", "read_range", "filter"}
             and not advanced.readonly(name, args)):
@@ -703,7 +748,7 @@ def _confirm_info(name: str, args: dict[str, Any], session, context: CommandCont
         return {"action": name, "title": "Clear entire Word document", "file_name": label,
                 "detail": f"Create a blank copy of {label} using the default Word layout. "
                           "This clears all text, tables, pictures, headers, footers and other content.",
-                "target": {}, "exact": {}}
+                "target": {}, "exact": word.destructive_preview(_path_for(context, file_id), "clear_document", args)}
     target = {"clear_cells": "Clear cell values", "clear_columns": "Clear column values", "clear_rows": "Clear row values", "delete_column": "Delete column", "delete_columns": "Delete columns", "delete_row": "Delete row", "delete_rows": "Delete rows",
               "delete_table": "Delete table", "delete_sheet": "Delete sheet",
               "remove_duplicates": "Remove duplicate rows", "word_delete_paragraph": "Delete paragraph",
@@ -1059,6 +1104,9 @@ _CLEAR_WHOLE_DOCUMENT = re.compile(
 
 
 def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> dict[str, Any]:
+    if context.tool_group == "word_all" and re.fullmatch(
+            r"(?:please\s+)?(?:delete|remove)\s+(?:the\s+)?section\s+\d+[.!]?", context.command.strip(), re.I):
+        return _commit_result(session, context, "Remove the section break and keep its content, or delete the section and its contents?")
     if confirmed and context.reviewed_summary is not None:
         return _commit_result(session, context, context.reviewed_summary)
     if (len(context.original_ids) == 1 and context.tool_group == "word_all"
@@ -1077,7 +1125,7 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
     complete, model = _model_client()
     available_tools = tools_for(context.tool_group)
     tool_choice = "auto"
-    if context.tool_group in {"docx", "xlsx"}:
+    if context.tool_group in {"docx", "xlsx", "word_blank"}:
         available_tools = deepcopy(available_tools)
         function = available_tools[0]["function"]
         tool_choice = {"type": "function", "function": {"name": function["name"]}}
@@ -1124,7 +1172,7 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
         context.messages.append(serialized)
         calls = serialized.get("tool_calls") or []
         if not calls:
-            if context.tool_group in {"docx", "xlsx"}:
+            if context.tool_group in {"docx", "xlsx", "word_blank"}:
                 raise RuntimeError("The model returned text without generating the requested file. Please try again.")
             return _review_or_commit(session, context, message.content or "Done.")
         if len(calls) > 1:
@@ -1150,7 +1198,7 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
                 preview = overwrite_preview(_path_for(context, args["file_id"]), name, args)
                 if preview:
                     preview["file_name"] = session.files[args["file_id"]].display_name if args["file_id"] in session.files else "Generated file"
-            if preview or name in DESTRUCTIVE_TOOLS:
+            if preview or (name in DESTRUCTIVE_TOOLS and name not in word_ops.CATALOG):
                 if name == "remove_duplicates":
                     context.activity.append({"tool": name, "detail": "Checking the selected rows for duplicate values before confirmation"})
                 confirmation = preview or _confirm_info(name, args, session, context)
@@ -1158,6 +1206,11 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
                 confirmation = None
             step = _describe_step(session, context, name, args, confirmation)
             result = _execute(name, dict(args), context)
+            if step and name in word_ops.CATALOG and "changes" in result:
+                step["exact"] = {"headers": ["Part", "Before", "After"], "values": result.pop("changes")}
+                if result.get("note") or isinstance(result.get("fields"), str):
+                    step["detail"] += " " + (result.get("note") or result["fields"])
+                context.needs_review = True
             if step and name in advanced.CATALOG:
                 step["exact"] = {"headers":["Cell", "Before", "After"], "values": result["sample"],
                                  "cell_count":result["changed_cells"], "range":args["cell_range"],
@@ -1169,6 +1222,8 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
                 context.needs_review |= bool(confirmation or name in reporting.CATALOG or name in advanced.CATALOG or (name in workbook_ops.CATALOG and name != "add_cell_comment") or name in
                                              {"sort", "rename_sheet", "create_table", "modify_table",
                                               "add_row", "add_column", "word_add_table_row", "word_add_table_column"})
+            if context.tool_group == "word_blank":
+                return _review_or_commit(session, context, f"Created {result['file_name']}.")
             if name in (*TOOL_GROUPS["create"], "draft_from_template"):
                 break
             content = _json_value(result)
@@ -1177,7 +1232,7 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
             context.messages.append({"role": "tool", "tool_call_id": call["id"], "name": name,
                                      "content": json.dumps(content, default=str)})
         except Exception as exc:
-            if context.staged_steps or name in workbook_ops.CATALOG or name in advanced.CATALOG or name in reporting.CATALOG:
+            if context.staged_steps or name in word_ops.CATALOG or name in workbook_ops.CATALOG or name in advanced.CATALOG or name in reporting.CATALOG:
                 raise ValueError(f"Workflow discarded because {name} failed: {exc}") from exc
             context.activity.append({"tool": name, "detail": f"Tool error: {exc}"})
             context.messages.append({"role": "tool", "tool_call_id": call["id"], "name": name,
@@ -1188,6 +1243,8 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
 
 
 def _describe_step(session, context, name, args, confirmation):
+    if word_ops.readonly(name, args):
+        return None
     if name in advanced.CATALOG and advanced.readonly(name,args):
         return None
     if confirmation:
@@ -1226,6 +1283,8 @@ def _review_or_commit(session, context, summary):
         "exact": {}, "target": {},
     }
     confirmation["steps"] = steps
+    if len(steps) > 1 and context.tool_group == "word_all":
+        confirmation["title"] = "Review Word changes"
     return {"status": "confirmation_required", "command_id": context.command_id,
             "confirmation_id": uuid.uuid4().hex, "confirmation": confirmation,
             "activity": context.activity, "usage": groq_usage.summarize(context.usage_records)}
