@@ -6,6 +6,13 @@ from docx.section import Section
 
 from backend.tools.word_tools import _paragraph
 
+SECTION_STARTS = {
+    "next_page": WD_SECTION_START.NEW_PAGE,
+    "continuous": WD_SECTION_START.CONTINUOUS,
+    "odd_page": WD_SECTION_START.ODD_PAGE,
+    "even_page": WD_SECTION_START.EVEN_PAGE,
+}
+
 
 def refresh_fields(doc):
     settings = doc.settings.element
@@ -180,14 +187,14 @@ def structure(doc, spec):
             for node in group:
                 body.sectPr.addprevious(node)
     elif spec.action == "append_section":
-        doc.add_section(WD_SECTION_START[spec.break_type.upper()])
+        doc.add_section(SECTION_STARTS[spec.break_type])
     elif spec.action == "section_break":
         p = _paragraph(doc, spec.paragraph)
         if p._p.xpath("./w:pPr/w:sectPr"):
             raise ValueError("This paragraph already ends a section")
         props = next(props for blocks, props in parts if p._p in blocks)
         p._p.get_or_add_pPr().append(props.clone())
-        Section(props, doc.part).start_type = WD_SECTION_START[spec.break_type.upper()]
+        Section(props, doc.part).start_type = SECTION_STARTS[spec.break_type]
     elif spec.action == "layout":
         section = checked(doc.sections, spec.section, "section")
         if spec.orientation is None and spec.columns is None:

@@ -36,6 +36,8 @@ def output(source, dest, spec):
         if source is not None:
             raise ValueError("Omit file_id for a blank document")
         doc = Document()
+        doc.core_properties.author = ""
+        doc.core_properties.comments = ""
         if spec.title is not None:
             doc.core_properties.title = spec.title
         doc.save(dest)

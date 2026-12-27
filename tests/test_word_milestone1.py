@@ -177,6 +177,31 @@ def test_breaks_navigation_and_outline_moves(tmp_path):
     assert Document(p).sections[1].start_type == WD_SECTION_START.ODD_PAGE
 
 
+@pytest.mark.parametrize("action,break_type,expected", [
+    ("section_break", None, WD_SECTION_START.NEW_PAGE),
+    ("section_break", "next_page", WD_SECTION_START.NEW_PAGE),
+    ("section_break", "continuous", WD_SECTION_START.CONTINUOUS),
+    ("section_break", "odd_page", WD_SECTION_START.ODD_PAGE),
+    ("section_break", "even_page", WD_SECTION_START.EVEN_PAGE),
+    ("append_section", None, WD_SECTION_START.NEW_PAGE),
+    ("append_section", "next_page", WD_SECTION_START.NEW_PAGE),
+    ("append_section", "continuous", WD_SECTION_START.CONTINUOUS),
+    ("append_section", "odd_page", WD_SECTION_START.ODD_PAGE),
+    ("append_section", "even_page", WD_SECTION_START.EVEN_PAGE),
+])
+def test_section_start_types_preserve_paragraphs(tmp_path, action, break_type, expected):
+    path = tmp_path / f"{action}-{break_type or 'default'}.docx"
+    doc = Document(); doc.add_paragraph("Anchor"); doc.add_paragraph("Untouched"); doc.save(path)
+    before = [paragraph.text for paragraph in Document(path).paragraphs]
+    args = {"action": action}
+    if action == "section_break": args["paragraph"] = 0
+    if break_type is not None: args["break_type"] = break_type
+    edit(path, "word_structure", **args)
+    after = Document(path)
+    assert after.sections[1].start_type == expected
+    assert [paragraph.text for paragraph in after.paragraphs[:len(before)]] == before
+
+
 def test_running_content_variants(source):
     for kind in ["even", "first", "default"]:
         edit(source, "word_running_content", action="set", section=1, part="header", variant=kind,
@@ -222,6 +247,16 @@ def test_file_formats(source, tmp_path, monkeypatch):
     monkeypatch.setattr(formats, "soffice", lambda: None)
     with pytest.raises(ValueError, match="Install LibreOffice to export DOCX as PDF"):
         convert(source, "result.pdf", "export", "pdf")
+
+
+def test_blank_document_clears_default_properties_and_keeps_title(tmp_path):
+    from backend.word import formats
+    path = tmp_path / "blank-metadata.docx"
+    formats.output(None, path, formats.WordFileSpec(action="blank", title="New document"))
+    properties = Document(path).core_properties
+    assert properties.author == ""
+    assert properties.comments == ""
+    assert properties.title == "New document"
 
 
 @pytest.mark.parametrize("approve", [True, False])
