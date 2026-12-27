@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 from docx import Document as WordDocument
+from PIL import Image
 
 from backend import agent, main
 
@@ -585,6 +586,143 @@ def test_word_command_creates_an_edited_copy_and_requires_confirmation_for_delet
     assert pending["status"] == "confirmation_required"
     assert pending["confirmation"]["title"] == "Delete Word table"
     assert pending["confirmation"]["exact"]["sample_rows"] == [["Task", "Owner"], ["Review", "Asha"]]
+
+
+def test_word_content_preview_cancel_confirm_and_undo(client, monkeypatch):
+    session_id = client.post("/api/sessions").json()["session_id"]
+    original = docx_bytes()
+    uploaded = client.post(f"/api/sessions/{session_id}/files", files=[
+        ("files", ("update.docx", original, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+    ]).json()["files"][0]
+    command = {"file_id": uploaded["file_id"], "action": "replace", "index": 1, "text": "Approved"}
+    use_fake_groq(monkeypatch, tool_call("replace", "word_content", command), FakeMessage(content="Updated the paragraph."))
+    pending = wait_for_command(client, session_id,
+                               client.post(f"/api/sessions/{session_id}/commands", json={"command": "Rewrite the status"}))
+    assert pending["status"] == "confirmation_required"
+    assert "Draft status" in str(pending["confirmation"]["exact"])
+    assert "Approved" in str(pending["confirmation"]["exact"])
+    cancelled = client.post(f"/api/sessions/{session_id}/commands/confirm", json={
+        "confirmation_id": pending["confirmation_id"], "confirmed": False,
+    })
+    assert wait_for_command(client, session_id, cancelled)["status"] == "cancelled"
+    assert main.sessions[session_id].current_file_ids == [uploaded["file_id"]]
+    assert client.get(f"/api/sessions/{session_id}/files/{uploaded['file_id']}/download").content == original
+
+    use_fake_groq(monkeypatch, tool_call("replace", "word_content", command), FakeMessage(content="Updated the paragraph."))
+    pending = wait_for_command(client, session_id,
+                               client.post(f"/api/sessions/{session_id}/commands", json={"command": "Rewrite the status"}))
+    approved = client.post(f"/api/sessions/{session_id}/commands/confirm", json={
+        "confirmation_id": pending["confirmation_id"], "confirmed": True,
+    })
+    result = wait_for_command(client, session_id, approved)
+    output = client.get(f"/api/sessions/{session_id}/files/{result['files'][0]['file_id']}/download")
+    assert WordDocument(BytesIO(output.content)).paragraphs[1].text == "Approved"
+    assert client.post(f"/api/sessions/{session_id}/undo").json()["status"] == "undone"
+
+
+def test_compound_word_content_and_list_changes_use_one_confirmation(client, monkeypatch):
+    session_id = client.post("/api/sessions").json()["session_id"]
+    uploaded = client.post(f"/api/sessions/{session_id}/files", files=[
+        ("files", ("update.docx", docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+    ]).json()["files"][0]
+    use_fake_groq(monkeypatch,
+                  tool_call("rewrite", "word_content", {"file_id": uploaded["file_id"], "action": "replace", "index": 1, "text": "Approved status"}),
+                  tool_call("list", "word_list", {"file_id": uploaded["file_id"], "action": "convert", "paragraph": 1, "kind": "bullet"}),
+                  FakeMessage(content="Rewrote and formatted the status."))
+    pending = wait_for_command(client, session_id,
+                               client.post(f"/api/sessions/{session_id}/commands", json={"command": "Rewrite and bullet the status"}))
+    assert pending["status"] == "confirmation_required"
+    assert [step["action"] for step in pending["confirmation"]["steps"]] == ["word_content", "word_list"]
+    result = wait_for_command(client, session_id, client.post(f"/api/sessions/{session_id}/commands/confirm", json={
+        "confirmation_id": pending["confirmation_id"], "confirmed": True,
+    }))
+    output = client.get(f"/api/sessions/{session_id}/files/{result['files'][0]['file_id']}/download")
+    check = WordDocument(BytesIO(output.content))
+    assert check.paragraphs[1].text == "Approved status"
+    assert check.paragraphs[1].style.name == "List Bullet"
+    assert client.post(f"/api/sessions/{session_id}/undo").json()["status"] == "undone"
+
+
+def test_uploaded_image_is_inserted_into_same_session_document(client, monkeypatch):
+    image = BytesIO()
+    Image.new("RGB", (3, 2), "green").save(image, format="PNG")
+    session_id = client.post("/api/sessions").json()["session_id"]
+    uploaded = client.post(f"/api/sessions/{session_id}/files", files=[
+        ("files", ("report.docx", docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+        ("files", ("figure.png", image.getvalue(), "image/png")),
+    ]).json()["files"]
+    document_id, image_id = [item["file_id"] for item in uploaded]
+    use_fake_groq(monkeypatch,
+                  tool_call("image", "word_graphic", {"file_id": document_id, "action": "insert_image",
+                                                         "image_file_id": image_id, "width_inches": 1}),
+                  FakeMessage(content="Inserted the uploaded figure."))
+    pending = wait_for_command(client, session_id,
+                               client.post(f"/api/sessions/{session_id}/commands", json={"command": "Insert figure.png in the report"}))
+    assert pending["status"] == "confirmation_required"
+    result = wait_for_command(client, session_id, client.post(f"/api/sessions/{session_id}/commands/confirm", json={
+        "confirmation_id": pending["confirmation_id"], "confirmed": True,
+    }))
+    output = client.get(f"/api/sessions/{session_id}/files/{result['files'][0]['file_id']}/download")
+    assert len(WordDocument(BytesIO(output.content)).inline_shapes) == 1
+    assert not WordDocument(BytesIO(client.get(f"/api/sessions/{session_id}/files/{document_id}/download").content)).inline_shapes
+
+
+def test_mail_merge_command_previews_and_publishes_generated_letters(client, monkeypatch):
+    workbook = Workbook(); sheet = workbook.active; sheet.title = "People"
+    sheet.append(["Name"]); sheet.append(["Asha"]); sheet.append(["Ben"])
+    data = BytesIO(); workbook.save(data)
+    template = WordDocument(); template.add_paragraph("Dear {{Name}}.")
+    template_bytes = BytesIO(); template.save(template_bytes)
+    session_id = client.post("/api/sessions").json()["session_id"]
+    files = client.post(f"/api/sessions/{session_id}/files", files=[
+        ("files", ("template.docx", template_bytes.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+        ("files", ("people.xlsx", data.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+    ]).json()["files"]
+    template_id, data_id = [item["file_id"] for item in files]
+    use_fake_groq(monkeypatch,
+                  tool_call("merge", "word_mail_merge", {"file_id": template_id, "data_file_id": data_id}),
+                  FakeMessage(content="Created two letters."))
+    pending = wait_for_command(client, session_id,
+                               client.post(f"/api/sessions/{session_id}/commands", json={"command": "Create letters for the people in the spreadsheet"}))
+    assert pending["status"] == "confirmation_required"
+    assert "Generated 2 letters" in str(pending["confirmation"]["exact"])
+    result = wait_for_command(client, session_id, client.post(f"/api/sessions/{session_id}/commands/confirm", json={
+        "confirmation_id": pending["confirmation_id"], "confirmed": True,
+    }))
+    merged = WordDocument(BytesIO(client.get(f"/api/sessions/{session_id}/files/{result['files'][0]['file_id']}/download").content))
+    text = "\n".join(paragraph.text for paragraph in merged.paragraphs)
+    assert "Asha" in text and "Ben" in text
+    assert client.post(f"/api/sessions/{session_id}/undo").json()["status"] == "undone"
+
+
+def test_tracked_word_revision_uses_review_cancel_and_undo(client, monkeypatch):
+    session_id = client.post("/api/sessions").json()["session_id"]
+    original = docx_bytes()
+    uploaded = client.post(f"/api/sessions/{session_id}/files", files=[
+        ("files", ("draft.docx", original, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+    ]).json()["files"][0]
+    args = {"file_id": uploaded["file_id"], "action": "track_replace", "paragraph": 1,
+            "original": "Draft", "replacement": "Approved", "category": "spelling"}
+    use_fake_groq(monkeypatch, tool_call("revision", "word_revision", args), FakeMessage(content="Tracked the correction."))
+    pending = wait_for_command(client, session_id,
+                               client.post(f"/api/sessions/{session_id}/commands", json={"command": "Correct the spelling with track changes"}))
+    assert pending["status"] == "confirmation_required"
+    assert "Draft" in str(pending["confirmation"]["exact"]) and "Approved" in str(pending["confirmation"]["exact"])
+    cancelled = client.post(f"/api/sessions/{session_id}/commands/confirm", json={
+        "confirmation_id": pending["confirmation_id"], "confirmed": False,
+    })
+    assert wait_for_command(client, session_id, cancelled)["status"] == "cancelled"
+    assert client.get(f"/api/sessions/{session_id}/files/{uploaded['file_id']}/download").content == original
+
+    use_fake_groq(monkeypatch, tool_call("revision", "word_revision", args), FakeMessage(content="Tracked the correction."))
+    pending = wait_for_command(client, session_id,
+                               client.post(f"/api/sessions/{session_id}/commands", json={"command": "Correct the spelling with track changes"}))
+    result = wait_for_command(client, session_id, client.post(f"/api/sessions/{session_id}/commands/confirm", json={
+        "confirmation_id": pending["confirmation_id"], "confirmed": True,
+    }))
+    output = client.get(f"/api/sessions/{session_id}/files/{result['files'][0]['file_id']}/download")
+    assert WordDocument(BytesIO(output.content)).paragraphs[1]._p.xpath(".//w:ins")
+    assert client.post(f"/api/sessions/{session_id}/undo").json()["status"] == "undone"
 
 
 def test_malformed_groq_null_updates_recover_as_confirmed_cell_clear(client, monkeypatch):

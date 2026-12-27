@@ -67,7 +67,23 @@ class Scope(BaseModel):
                 if name == "word_running_content" and args.get("variant") != "even":
                     return
             index = args.get("paragraph")
+            if name == "word_content":
+                index = args.get("index") if args.get("action") in {"insert", "replace", "delete_sentence"} else None
+            if name == "word_graphic" and args.get("action") not in {"insert_image", "insert_equation", "insert_shape"}:
+                index = None
+            if name == "word_revision" and args.get("action") != "track_replace":
+                index = None
+            if name == "word_comment" and args.get("action") not in {"add", "reply"}:
+                index = None
+            if name == "word_reference" and args.get("action") not in {"add_note", "citation"}:
+                index = None
+            if name == "word_reference" and args.get("action") == "cross_reference":
+                indexes = (args.get("paragraph"), args.get("target_paragraph"))
+                if all(isinstance(i, int) and self.first <= i+1 <= self.last for i in indexes):
+                    return
             if isinstance(index, int) and self.first <= index+1 <= self.last:
+                if name in {"word_content", "word_list", "word_graphic"}:
+                    return
                 if name == "word_format" and args.get("target") in {"text", "paragraph"}:
                     return
                 if name == "word_outline" and (args.get("action") != "move" or

@@ -67,3 +67,25 @@ def test_word_structure_and_formatting_routes():
     assert "word_file" in _names(agent.route("Import this as Word", ["notes.md"])[0])
     assert "word_file" in _names(agent.route("Create a byte-for-byte copy from this template", ["brief.docx"])[0])
     assert agent.route("Use the spreadsheet to revise the document", ["data.xlsx","brief.docx"]) == ("full", False)
+
+
+def test_routes_word_milestone2_operations():
+    word_names = _names("word_all")
+    for prompt, tool in [("Rewrite this paragraph in a formal tone", "word_content"),
+                         ("Remove the second sentence", "word_content"),
+                         ("Turn this paragraph into a checklist", "word_list"),
+                         ("Sort the Word table by column 2", "word_table"),
+                         ("Insert the uploaded image into the report", "word_graphic"),
+                         ("Add a rectangle and equation x squared equals 4", "word_graphic")]:
+        group, _ = agent.route(prompt, ["brief.docx"])
+        assert tool in _names(group)
+    assert agent.route("insert the uploaded image in the report", ["brief.docx", "figure.jpeg"]) == ("word_all", False)
+    assert {"word_content", "word_list", "word_table", "word_graphic"} <= word_names
+
+
+def test_routes_word_milestone3_review_and_crossfile_operations():
+    word_names = _names("word_all")
+    for tool in ("word_reference", "word_revision", "word_comment", "word_audit", "word_crossfile", "word_mail_merge"):
+        assert tool in word_names
+    assert agent.route("Audit this Word document for accessibility", ["brief.docx"])[0] == "word_all"
+    assert agent.route("Merge these recipients into letters", ["brief.docx", "people.xlsx"])[0] == "full"

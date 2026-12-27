@@ -31,6 +31,8 @@ from backend.core.preview import overwrite_preview
 from backend.tools import excel_tools as excel
 from backend.tools import word_tools as word
 from backend.word import structure as word_ops
+from backend.word import content as word_content
+from backend.word import w3 as word_w3
 from backend.word.formats import output as word_output
 
 groq_usage = import_module("groq usage.tracker")
@@ -111,6 +113,9 @@ TOOLS = [
 ]
 
 DESTRUCTIVE_TOOLS.update({"word_structure", "word_running_content"})
+word_ops.CATALOG.update(word_content.CATALOG)
+word_ops.CATALOG.update(word_w3.CATALOG)
+DESTRUCTIVE_TOOLS.update({"word_content", "word_table", "word_graphic", "word_reference", "word_revision", "word_comment", "word_crossfile"})
 
 for tool_name, (arguments, description) in (workbook_ops.CATALOG | advanced.CATALOG | reporting.CATALOG | word_ops.CATALOG).items():
     TOOLS.append({"type": "function", "function": {"name": tool_name, "description": description,
@@ -168,7 +173,7 @@ def file_kinds(files: list[Any]) -> tuple[bool, bool, bool]:
             has_word = True
         elif extension in SUPPORTED_EXCEL_EXTENSIONS:
             has_excel = True
-        else:
+        elif extension not in {"png", "jpg", "jpeg"}:
             has_unknown = True
     return has_word, has_excel, has_unknown
 
@@ -289,7 +294,10 @@ def _summary_for_ids(session, file_ids: list[str], paragraph_bounds=None) -> lis
     for file_id in file_ids:
         item = session.files[file_id]
         try:
-            if item.path.suffix.lower() in {".md", ".pdf"}:
+            if item.path.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                summary = {"media_type": "image", "size_bytes": item.size,
+                           "instruction": "Use word_graphic with this file_id to insert the image into a DOCX."}
+            elif item.path.suffix.lower() in {".md", ".pdf"}:
                 summary = {"import_format": item.path.suffix[1:], "size_bytes": item.size}
             else:
                 summary = word.read_document(item.path, paragraph_bounds) if item.path.suffix.lower() == ".docx" else excel.get_summary(item.path)
@@ -308,6 +316,9 @@ def inspect_session(session) -> dict[str, Any]:
     file_description = json.dumps(files, ensure_ascii=False, default=str)
     fallback_lines = []
     for entry in files:
+        if entry["summary"].get("media_type") == "image":
+            fallback_lines.append(f"{entry['file_name']}: uploaded image available for Word insertion.")
+            continue
         if "import_format" in entry["summary"]:
             fallback_lines.append(f"{entry['file_name']} can be imported into Word.")
             continue
@@ -431,6 +442,11 @@ def start_command(session, command: str, output_format: str | None = None, scope
                           "numbers explain that only explicit page blocks can be addressed. For an ambiguous "
                           "section deletion ask whether to remove the break or the section and its contents. "
                           "Use word_format for rich text or style updates and preserve verbatim requested text. "
+                          "Use word_content for supplied draft/rewrite text and exact content restructuring; use word_graphic "
+                          "with the image file ID for session-uploaded PNG/JPEG files. "
+                          "Use word_revision for redline edits, word_comment for anchored review threads, word_audit for read-only checks, "
+                          "and word_reference for notes and fields. For proofread_text, report findings only and mention when its text is truncated. "
+                          "word_crossfile makes a snapshot that must be refreshed explicitly. "
                           "To merge documents use word_merge_documents with the source IDs in order.")
     elif tool_group == "template":
         system_content = ("Draft a new Word file using the named template. Use the supplied summaries to select "
@@ -511,8 +527,24 @@ def _execute(name: str, args: dict[str, Any], context: CommandContext) -> Any:
             context.generated_names[new_id] = f"document-{spec.action}.{spec.format}"
             result = {"file_id": new_id, "file_name": context.generated_names[new_id]}
         else:
-            result = word_ops.edit(_path_for(context, spec.file_id), name, spec)
-            if not word_ops.readonly(name, args):
+            if name == "word_mail_merge":
+                new_id = uuid.uuid4().hex
+                dest = context.work_dir / f"{new_id}.docx"
+                merge_result = word_w3.mail_merge(_path_for(context, spec.file_id),
+                                                  _path_for(context, spec.data_file_id), dest,
+                                                  spec.sheet)
+                context.working_paths[new_id] = dest
+                context.generated_ids.append(new_id)
+                context.generated_names[new_id] = "mail-merge.docx"
+                result = {**merge_result, "file_id": new_id, "file_name": "mail-merge.docx",
+                          "changes": [["mail merge", "", f"Generated {merge_result['letters']} letters"]]}
+            elif name in word_content.CATALOG:
+                result = word_content.edit(_path_for(context, spec.file_id), name, spec, context.working_paths)
+            elif name in word_w3.CATALOG:
+                result = word_w3.edit(_path_for(context, spec.file_id), name, spec, context.working_paths)
+            else:
+                result = word_ops.edit(_path_for(context, spec.file_id), name, spec)
+            if name != "word_mail_merge" and not (word_ops.readonly(name, args) or word_w3.readonly(name, args)):
                 _record_edit(context, spec.file_id, name)
         context.activity.append({"tool": name, "detail": name.replace("_", " "), "target": args,
                                  "command_id": context.command_id, "command": context.command})
@@ -1243,7 +1275,7 @@ def run_loop(session, context: CommandContext, *, confirmed: bool = False) -> di
 
 
 def _describe_step(session, context, name, args, confirmation):
-    if word_ops.readonly(name, args):
+    if word_ops.readonly(name, args) or word_w3.readonly(name, args):
         return None
     if name in advanced.CATALOG and advanced.readonly(name,args):
         return None

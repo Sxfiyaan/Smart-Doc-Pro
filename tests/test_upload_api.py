@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import time
 
+from PIL import Image
 import pytest
 from fastapi.testclient import TestClient
 
@@ -48,6 +49,32 @@ def test_upload_list_download_and_delete(client: TestClient):
     assert client.delete(f"/api/sessions/{session_id}").status_code == 204
     assert not directory.exists()
     assert client.get(f"/api/sessions/{session_id}/files").status_code == 404
+
+
+def test_png_upload_is_kept_in_the_same_session_as_docx(client: TestClient):
+    session_id = create_session(client)
+    docx = io.BytesIO()
+    from docx import Document
+    Document().save(docx)
+    image = io.BytesIO()
+    Image.new("RGB", (2, 2), "blue").save(image, format="PNG")
+    response = client.post(f"/api/sessions/{session_id}/files", files=[
+        ("files", ("report.docx", docx.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+        ("files", ("photo.png", image.getvalue(), "image/png")),
+    ])
+    assert response.status_code == 201
+    assert [item["file_name"] for item in response.json()["files"]] == ["report.docx", "photo.png"]
+    assert len(main.sessions[session_id].current_file_ids) == 2
+
+
+@pytest.mark.parametrize("filename", ["figure.jpg", "figure.jpeg"])
+def test_jpeg_extensions_are_uploadable(client: TestClient, filename: str):
+    session_id = create_session(client)
+    response = client.post(f"/api/sessions/{session_id}/files", files=[
+        ("files", (filename, b"image bytes", "image/jpeg")),
+    ])
+    assert response.status_code == 201
+    assert response.json()["files"][0]["file_name"] == filename
 
 
 def test_remove_selected_file_keeps_other_uploads(client: TestClient):
@@ -152,7 +179,7 @@ def test_expired_session_is_removed(client: TestClient):
 
 def test_home_page_and_health_endpoint(client: TestClient):
     assert client.get("/").status_code == 200
-    assert "Drop Excel, CSV, or Word files here" in client.get("/").text
+    assert "Drop Excel, CSV, Word, or image files here" in client.get("/").text
     assert client.get("/api/health").json() == {"status": "ok"}
 
 

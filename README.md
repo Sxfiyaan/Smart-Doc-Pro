@@ -77,3 +77,30 @@ Upload a DOCX, Markdown file, or text-bearing PDF in the edit workflow. To start
 For example, ask "Make section 2 landscape with two columns", "Set the default footer in section 2 to Confidential followed by the page number", or "Make the Heading 2 style navy and set Normal line spacing to 1.15". Word recalculates dynamic fields. SmartDoc requests an update on open when it inserts a field or refreshes the TOC, so Word may ask permission. SmartDoc does not calculate a physical page count.
 
 Word milestone checks run with `python -m pytest -q tests/test_word_milestone1.py`. They reopen the saved DOCX, inspect package relationships and XML, compare untouched content, and exercise approval, cancellation, and Undo. Where LibreOffice is installed the validity helper also renders outputs to PDF.
+
+## Word milestone 2: content and graphics
+
+PNG, JPG and JPEG files can be uploaded alongside a DOCX in the same session. Word changes still use working copies and the existing combined review, publish and Undo flow. The language model drafts or rewrites prose; the content tool applies the supplied text and does not independently generate writing.
+
+| Tool | Supported commands | Limitations |
+| --- | --- | --- |
+| word_content | Insert or replace paragraph text, remove one exact sentence, delete a heading section with its subordinate paragraphs, or move that section. | Section targets must be unique exact built-in H1-H6 headings. Sentence deletion requires an exact unique phrase. SmartDoc does not infer page-based boundaries. |
+| word_list | Convert a paragraph to a bullet, numbered item, checklist glyph, shaded callout, blockquote, or normal paragraph. | Uses built-in single-level Word list styles. Checklist marks are text glyphs, not interactive form controls. |
+| word_table | Apply a built-in table style, sort data rows by one column, set a row height or column width, or merge a rectangular cell range. Existing row/column tools add or remove table dimensions. | Sorting compares cell text case-insensitively and treats the first row as a header. Advanced border presets and multi-level sorting are not supported. |
+| word_graphic | Insert, resize, align, caption or delete uploaded PNG/JPEG images. Insert, resize, align or delete a plain-text equation. Insert, resize, align or delete a rectangle, circle, ellipse, arrow or line. | Equations remain editable text, not Office Math. Shapes use basic VML and have no text/fill customization. Unsupported/complex equation and graphic formats return an error. Word controls final layout and pagination. |
+
+W2 checks run with `python -m pytest -q tests/test_word_milestone2.py`. They reopen each changed DOCX, parse package XML and verify internal relationship targets; when LibreOffice is available, the shared validity check also converts each output to PDF.
+## Word milestone 3: references, review, audit and cross-file work
+
+W3 uses the same session working copies and review/Undo flow. Read-only audits and revision/comment listings do not publish edits. Word recalculates footnote/endnote and cross-reference fields when opened; SmartDoc does not paginate or refresh fields itself.
+
+| Tool | Supported commands | Limitations |
+| --- | --- | --- |
+| word_reference | Add, edit or remove footnotes/endnotes; insert inline citation text, a numbered references list, or a clickable REF field to a paragraph bookmark. | Bibliography sources are supplied as text. Word updates reference fields on open. |
+| word_revision | Create tracked paragraph replacements tagged as spelling, grammar, clarity, tone or other; list revisions and accept/reject by ID or category. | Replacement is limited to a unique text occurrence in a paragraph and rejects ranges crossing comments or drawings. SmartDoc category labels are stored in the Word revision author field. |
+| word_comment | Add an anchored comment, reply in a comment thread, list comments or resolve a thread. | Comment anchors target body paragraph runs. |
+| word_audit | Report heading-level skips, empty headings, unmarked table header rows and images missing alt text; extract body paragraphs for LLM proofreading suggestions. | Audit is read-only. Custom brand/legal rules, contrast and physical page layout are not checked; proofreading extraction is bounded by the tool response. |
+| word_crossfile | Insert a selected XLSX/CSV range as a Word table and explicitly refresh its snapshot from the source later. | Values are snapshots. SmartDoc does not maintain an automatic live Word/Excel link or insert linked Excel charts. Refresh requires the source file in the same session and unchanged range dimensions. |
+| word_mail_merge | Replace `{{Header}}` placeholders in a DOCX template for each CSV/XLSX row and generate one DOCX containing the resulting letters. | Output is a combined DOCX of up to 500 recipients. Header/footer paragraphs and body/table placeholders are supported; images, conditional rules and separate per-recipient files are not. |
+
+W3 checks run with `python -m pytest -q tests/test_word_milestone3.py`. The checks reopen DOCX outputs, parse package XML and validate internal relationship targets; PDF rendering is skipped automatically when LibreOffice is unavailable.
